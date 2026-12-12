@@ -374,6 +374,21 @@ def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
         ('sync', 'requested')
     """
     requested = _requested_xfer_mode(extra_config)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1) or 1
+    if dcp_size > 1:
+        # The async mode orders its copies behind the readback gate of one rank's
+        # graphs; its use under DCP (a copy per rank of pages that other ranks'
+        # graphs also write) is not designed yet.
+        if requested == "async":
+            raise ValueError(
+                f"xfer_mode=async does not support DCP "
+                f"(decode_context_parallel_size={dcp_size}). Set xfer_mode to auto or "
+                "sync in kv_connector_extra_config"
+            )
+        if requested == "sync":
+            return "sync", "requested"
+        return "sync", f"decode_context_parallel_size={dcp_size}, which has no async mode"
     if requested != "auto":
         return requested, "requested"
     reasons = []
