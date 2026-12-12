@@ -311,6 +311,46 @@ def test_waiting_request_keeps_its_prefix(model_dir, refresh, want_hit):
     assert hits.get("A2") == want_hit, hits
 
 
+def test_refresh_with_shared_prefix_moves_each_block_once(model_dir):
+    # Two waiting requests extend the same cached 320-token prompt (a parent
+    # and a sub-agent, or a shared system prompt). Each block is taken off the
+    # queue once; the shared blocks end where the request nearest the head
+    # puts them, and the queue stays a consistent list of all free blocks.
+    s = make_scheduler(model_dir, num_blocks=64, prefix_refresh_s=1)
+    shared = tokens(1, 320)
+    finish(s, make_request("A", shared, 1))
+    finish(s, make_request("B", tokens(2, 320), 1))
+    s.add_request(make_request("x", shared + [5] * 32, 1))
+    s.add_request(make_request("y", shared + [6] * 32, 1))
+    before = free_ids(s)
+    s.test_clock[0] = 100.0
+    s._refresh_waiting_prefixes()
+    after = free_ids(s)
+    assert sorted(after) == sorted(before)
+    num_free = s.kv_cache_manager.block_pool.get_num_free_blocks()
+    assert len(after) == len(set(after)) == num_free
+    assert s.prefix_refresh_blocks_moved == 20
+    a_blocks = s.kv_cache_manager.coordinator.find_longest_cache_hit(
+        s.requests["x"].block_hashes, s.requests["x"].num_tokens - 1
+    )[0][0]
+    assert after[-20:] == [b.block_id for b in reversed(a_blocks)]
+    # A second refresh with the same queue keeps the order.
+    s.test_clock[0] = 200.0
+    s._refresh_waiting_prefixes()
+    assert free_ids(s) == after
+
+
+def test_refresh_cost_is_logged_once_a_minute(model_dir, caplog):
+    s = make_scheduler(model_dir, num_blocks=64, prefix_refresh_s=1)
+    two_cached_then_waiting(s)
+    for t in (100.0, 130.0, 160.0):
+        s.test_clock[0] = t
+        with caplog.at_level("INFO", logger="vllm_neuron.vllm.core.scheduler"):
+            s._refresh_waiting_prefixes()
+    assert s._refresh_calls == 0  # reset by the log at 160 s (60 s after 100)
+    assert any("prefix_refresh_s:" in r.getMessage() for r in caplog.records)
+
+
 def test_refresh_without_prefix_caching_is_a_no_op(model_dir):
     s = make_scheduler(model_dir, num_blocks=64, prefix_refresh_s=1, caching=False)
     finish(s, make_request("A", tokens(1, 320), 1))

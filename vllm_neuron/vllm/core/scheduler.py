@@ -477,6 +477,9 @@ class NeuronScheduler(Scheduler):
         }
         self._prefix_refreshed_at: float | None = None
         self.prefix_refresh_blocks_moved = 0
+        self._refresh_calls = 0
+        self._refresh_seconds = 0.0
+        self._refresh_logged_at: float | None = None
         # request id -> scheduler clock when first seen waiting (ttft_guard_s).
         self._waiting_seen: dict[str, float] = {}
         self._ttft_guard_on = False
@@ -640,9 +643,14 @@ class NeuronScheduler(Scheduler):
         manager = self.kv_cache_manager
         if not getattr(manager, "enable_caching", False):
             return
+        started = time.perf_counter()
         pool = manager.block_pool
         queue = pool.free_block_queue
-        moved: list = []
+        # block_id -> block, in the order they go back to the queue. Requests can
+        # share prefix blocks (system prompt, a parent's context): such a block
+        # is taken off the queue once and ends where the request nearest the
+        # head puts it.
+        moved: dict[int, object] = {}
         for req in reversed(list(self.waiting)):
             if req.num_computed_tokens or not req.block_hashes:
                 continue
@@ -657,11 +665,28 @@ class NeuronScheduler(Scheduler):
                         and not block.is_null
                         and getattr(block, "pool", None) in (None, pool)
                     ):
-                        queue.remove(block)
-                        moved.append(block)
+                        if moved.pop(block.block_id, None) is None:
+                            queue.remove(block)
+                        moved[block.block_id] = block
         if moved:
-            queue.append_n(moved)
+            queue.append_n(list(moved.values()))
             self.prefix_refresh_blocks_moved += len(moved)
+        # Its cost on the scheduler thread, logged once a minute.
+        self._refresh_calls += 1
+        self._refresh_seconds += time.perf_counter() - started
+        if self._refresh_logged_at is None:
+            self._refresh_logged_at = now
+        elif now - self._refresh_logged_at >= 60.0:
+            logger.info(
+                "prefix_refresh_s: %d refresh(es), %.1f ms each on average, "
+                "%d blocks moved in all",
+                self._refresh_calls,
+                1e3 * self._refresh_seconds / self._refresh_calls,
+                self.prefix_refresh_blocks_moved,
+            )
+            self._refresh_logged_at = now
+            self._refresh_calls = 0
+            self._refresh_seconds = 0.0
 
     def _reload_control_file(self) -> None:
         """Re-read the control file at most once a second, when its mtime has
