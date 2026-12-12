@@ -144,3 +144,46 @@ def test_registration_refuses_a_padded_page(geometry):
     caches = make_device_caches(geometry, kv_cache_config).caches
     with pytest.raises(NotImplementedError, match="padded page"):
         connector.register_kv_caches(caches)
+
+
+def test_registration_refuses_a_dcp_sharded_sliding_group(geometry):
+    """A sliding window spread over the DCP ranks is not a case the connector stores or looks up."""
+    specs = geometry.specs()
+    specs[2] = dataclasses.replace(specs[2], dcp_sharded=True)
+    kv_cache_config = make_kv_cache_config(geometry, NUM_BLOCKS, specs=specs)
+    _, connector = worker_connector(geometry, kv_cache_config)
+    caches = make_device_caches(geometry, kv_cache_config).caches
+    with pytest.raises(NotImplementedError, match="group 2 .*sharded"):
+        connector.register_kv_caches(caches)
+
+
+def test_registration_checks_each_group_span_against_the_dcp_layout(geometry):
+    """The spec chunks a sharded group by block x dcp tokens and an unsharded one by its block."""
+    kv_cache_config = make_kv_cache_config(geometry, NUM_BLOCKS)
+    _, connector = worker_connector(geometry, kv_cache_config)
+    spec = connector.connector_worker.spec
+    groups = list(spec.config.groups)
+    groups[0] = dataclasses.replace(groups[0], tokens_per_block=geometry.block)
+    spec.config = dataclasses.replace(spec.config, groups=tuple(groups))
+    caches = make_device_caches(geometry, kv_cache_config).caches
+    with pytest.raises(ValueError, match=r"KV cache group 0: .* spans 32"):
+        connector.register_kv_caches(caches)
+
+
+def test_registration_without_dcp_checks_nothing_about_spans():
+    geometry = Geometry(dcp=1)
+    kv_cache_config = make_kv_cache_config(geometry, NUM_BLOCKS)
+    (rank,) = make_ranks(geometry, kv_cache_config, count=1)
+    assert len(rank.worker._device_tensors) == geometry.num_regions
+
+
+def test_host_tier_warning_counts_tokens_of_the_full_attention_group(geometry):
+    """Group 0 may be a sliding group; the tier is sized in tokens of the group that spans the most."""
+    specs = geometry.specs()
+    kv_cache_config = make_kv_cache_config(
+        geometry, NUM_BLOCKS, specs=[specs[1], specs[0], specs[2], specs[3]]
+    )
+    _, connector = worker_connector(geometry, kv_cache_config)
+    spec = connector.connector_worker.spec
+    assert spec.config.groups[0].tokens_per_block == geometry.sliding_block
+    assert spec.full_attention_tokens_per_block == geometry.global_block

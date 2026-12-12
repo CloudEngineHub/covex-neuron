@@ -177,7 +177,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    FullAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
@@ -2317,6 +2321,17 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("async_staging_bytes", DEFAULT_NRTA_STAGING_BYTES)
         )
 
+    @property
+    def full_attention_tokens_per_block(self) -> int | None:
+        """Tokens one block of the full-attention group spans; None without groups.
+
+        The full-attention group spans the most tokens per block (a DCP-sharded block
+        spans ``block_size * dcp``, a sliding-window one ``block_size``), and its
+        blocks are what the tier holds for a long prompt. Group 0 may be either.
+        """
+        groups = getattr(self.config, "groups", None) or ()
+        return max(group.tokens_per_block for group in groups) if groups else None
+
     def _warn_if_not_larger_than_hbm(self, kv_caches: CanonicalKVCaches) -> None:
         """Warn when the host tier cannot hold more than the HBM prefix cache.
 
@@ -2329,8 +2344,7 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
         device_blocks = kv_caches.tensors[0].tensor.shape[0]
         if self.num_chunks > device_blocks:
             return
-        groups = getattr(self.config, "groups", None) or ()
-        tokens_per_block = groups[0].tokens_per_block if groups else None
+        tokens_per_block = self.full_attention_tokens_per_block
 
         def size(blocks: int) -> str:
             if tokens_per_block is None:
@@ -2751,14 +2765,63 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
         # These stores are submitted at the start of the next step.
         self._stores_deferred = bool(metadata.store_jobs)
 
+    def _dcp_size(self) -> int:
+        parallel_config = getattr(self.vllm_config, "parallel_config", None)
+        return max(1, getattr(parallel_config, "decode_context_parallel_size", 1) or 1)
+
+    def _check_dcp_groups(self, group_ids, groups) -> None:
+        """With DCP, check that each offloaded group spans the tokens the DCP layout gives it.
+
+        A DCP-sharded group keeps ``block_size`` tokens on each of the ``dcp`` ranks,
+        so one logical block spans ``block_size * dcp`` tokens, and a group that DCP
+        does not shard (the sliding-window groups of Neuron's runner) spans
+        ``block_size``. The offloading scheduler keys, aligns and sizes its chunks by
+        that span (``tokens_per_block`` of the spec config), and each rank copies its
+        own pages by block id, which is right for both kinds of group. A sliding-window
+        group that is DCP-sharded is not covered: its window would be spread over the
+        ranks, and neither the store masks nor the lookup of this connector are
+        written for that.
+        """
+        dcp = self._dcp_size()
+        if dcp <= 1:
+            return
+        spans = {group.group_id: group.tokens_per_block for group in self.spec.config.groups}
+        for group_id, group in zip(group_ids, groups):
+            group_spec = group.kv_cache_spec
+            if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                layer_specs = list(group_spec.kv_cache_specs.values())
+            else:
+                layer_specs = [group_spec]
+            for layer_spec in layer_specs:
+                if not isinstance(layer_spec, AttentionSpec):
+                    continue  # refused with its own message in register_kv_caches
+                sharded = bool(getattr(layer_spec, "dcp_sharded", True))
+                if sharded and not isinstance(layer_spec, FullAttentionSpec):
+                    raise NotImplementedError(
+                        f"CPU KV offloading with DCP does not cover KV cache group "
+                        f"{group_id} ({type(layer_spec).__name__}) sharded over the "
+                        f"{dcp} DCP ranks: only full-attention groups are sharded. "
+                        "Build the sliding-window KV specs with dcp_sharded=False, or "
+                        "run without CPU KV offloading"
+                    )
+                expected = layer_spec.block_size * (dcp if sharded else 1)
+                if spans.get(group_id) != expected:
+                    raise ValueError(
+                        f"KV cache group {group_id}: the offloading spec chunks it by "
+                        f"{spans.get(group_id)} tokens, but with DCP={dcp} its block "
+                        f"({layer_spec.block_size} tokens per rank, "
+                        f"{'sharded' if sharded else 'not sharded'}) spans {expected}"
+                    )
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         kv_cache_config = self.kv_cache_config
         num_blocks = kv_cache_config.num_blocks
         # The scheduler side builds its transfer specs over these groups only.
+        offloaded_group_ids = get_offloading_group_ids(kv_cache_config)
         offloaded_groups = [
-            kv_cache_config.kv_cache_groups[group_id]
-            for group_id in get_offloading_group_ids(kv_cache_config)
+            kv_cache_config.kv_cache_groups[group_id] for group_id in offloaded_group_ids
         ]
+        self._check_dcp_groups(offloaded_group_ids, offloaded_groups)
 
         # layer_name -> (K region, V region), plus that layer's region page size
         layer_regions: dict[str, tuple[torch.Tensor, ...]] = {}
@@ -2868,11 +2931,13 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
 
         logger.info(
             "Neuron offloading registration: %d layers -> %d regions, "
-            "num_blocks=%d, region page=%d B",
+            "num_blocks=%d, region page=%d B, %d B per chunk, dcp=%d",
             len(layer_regions),
             len(block_tensors),
             num_blocks,
             next(iter(region_page_size.values())) if region_page_size else 0,
+            sum(tensor.page_size_bytes for tensor in block_tensors),
+            self._dcp_size(),
         )
 
         self._init_worker(
