@@ -206,6 +206,9 @@ except ImportError:  # keep the module importable off-device (CPU unit tests)
 # libtorch-neuronx-lite's async_tensor_transfer_* ops (nrta in the code). The name
 # says what the mode does, so another implementation can replace nrta under it.
 _XFER_MODES = ("sync", "async")
+# Lookups of one request that settle its host hit on an aligned boundary
+# (``NeuronOffloadingConnector.get_num_new_matched_tokens``).
+_MAX_HIT_LOOKUPS = 8
 _NRTA_OPS = (
     "async_tensor_transfer_offload",
     "async_tensor_transfer_prefetch",
@@ -3120,24 +3123,70 @@ class NeuronOffloadingConnector(OffloadingConnector):
             results.failed_recving.update(self.connector_worker.take_failed_recving())
         return results
 
+    @property
+    def hit_alignment(self) -> int:
+        """Tokens a prior (HBM plus host hit) must be a multiple of.
+
+        Segmented prefill needs a block-aligned prior, as for the HBM prefix cache.
+        With DCP a prefill raises unless its cached length is a multiple of
+        ``decode_context_parallel_size * block_size``: the ownership stride, the
+        tokens of one logical block of a DCP-sharded group.
+        """
+        vllm_config = self._vllm_config
+        dcp = vllm_config.parallel_config.decode_context_parallel_size
+        return vllm_config.cache_config.block_size * max(1, dcp)
+
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        # Same cap as the HBM prefix cache: segmented prefill needs a block-aligned prior.
-        hit, load_async = super().get_num_new_matched_tokens(
-            request, num_computed_tokens
-        )
+        """The host hit past ``num_computed_tokens``, which ends on ``hit_alignment``.
+
+        Upstream bounds a hit by ``num_tokens - 1`` when a sliding-window group is
+        offloaded and by ``num_tokens`` otherwise, and a sliding group can end its
+        hit on any stored boundary. Cutting such a hit down afterwards is wrong
+        under DCP: the cut boundary needs the sliding window that ends there, and the
+        host may not hold it (loading an absent chunk is an error, not a miss). So the
+        lookup is run again with the bound moved down to the last aligned boundary,
+        until its result ends on one. Each run only reads the host index, so the
+        repeat has no side effect. A request whose lookup does not settle in
+        ``_MAX_HIT_LOOKUPS`` runs computes its tokens.
+        """
+        scheduler = self.scheduler
+        align = self.hit_alignment
+        sliding = bool(scheduler._sliding_window_groups)
+        # Upstream's bound by the groups this connector does not offload.
+        group_cap = self._max_loadable_tokens(request, num_computed_tokens)
+        bound = (request.num_tokens - 1) // align * align
+        hit: int | None = 0
+        load_async = False
+        for _ in range(_MAX_HIT_LOOKUPS):
+            room = bound - num_computed_tokens
+            # Nothing past the last aligned boundary can be reused. The lookup still
+            # runs (with no room): it sets up the request's offload state.
+            max_new = room + (1 if sliding else 0) if room >= align else 0
+            if group_cap is not None:
+                max_new = min(max_new, group_cap)
+            hit, load_async = scheduler.get_num_new_matched_tokens(
+                request, num_computed_tokens, max_num_new_tokens=max_new
+            )
+            if not hit:
+                break
+            end = num_computed_tokens + hit
+            if end % align == 0 and end <= bound:
+                break
+            bound = min(bound, end) // align * align
+        else:
+            # No settled boundary: compute the tokens, and leave the request's
+            # offload state as for a miss.
+            hit, load_async = scheduler.get_num_new_matched_tokens(
+                request, num_computed_tokens, max_num_new_tokens=0
+            )
         self._note_lookup(request.request_id, hit)
         if hit is not None and request.request_id in self._failed_load_requests():
             # A retry after a failed load computes the tokens (see _failed_load_requests).
             self._failed_load_requests().discard(request.request_id)
             return 0, False
-        if not hit:
-            return hit, load_async
-        block_size = self._vllm_config.cache_config.block_size
-        limit = (request.num_tokens - 1) // block_size * block_size
-        hit = min(hit, max(0, limit - num_computed_tokens))
-        return hit, bool(hit)
+        return hit, bool(hit) and load_async
 
     def populate_host_tier(self) -> None:
         """Make the host tier resident; see ``NeuronCPUOffloadingSpec.populate_host_tier``.
