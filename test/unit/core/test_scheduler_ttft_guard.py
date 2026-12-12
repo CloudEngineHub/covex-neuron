@@ -593,3 +593,71 @@ def test_mixed_workload_drains_with_uncached_first(
     want, got = drain(s, async_scheduling)
     assert got == want
     assert s.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+# ------------------------------------------------- failures and prefix-cache opt-out
+
+
+def two_waiting_on_a_shared_prefix(s):
+    shared = tokens(1, 320)
+    finish(s, make_request("A", shared, 1))
+    finish(s, make_request("B", tokens(2, 320), 1))
+    s.add_request(make_request("x", shared + [5] * 32, 1))
+    s.add_request(make_request("y", shared + [6] * 32, 1))
+
+
+def fail_second_lookup(s):
+    coordinator = s.kv_cache_manager.coordinator
+    real = coordinator.find_longest_cache_hit
+    calls = [0]
+
+    def flaky(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise RuntimeError("injected lookup failure")
+        return real(*args, **kwargs)
+
+    coordinator.find_longest_cache_hit = flaky
+
+
+def test_refresh_lookup_failure_leaves_the_free_queue_intact(model_dir):
+    s = make_scheduler(model_dir, num_blocks=64, prefix_refresh_s=1)
+    two_waiting_on_a_shared_prefix(s)
+    before = free_ids(s)
+    fail_second_lookup(s)
+    s.test_clock[0] = 100.0
+    with pytest.raises(RuntimeError, match="injected"):
+        s._refresh_waiting_prefixes()
+    assert free_ids(s) == before
+
+
+def test_schedule_survives_a_failing_optional_feature(model_dir, caplog):
+    s = make_scheduler(
+        model_dir,
+        num_blocks=64,
+        prefix_refresh_s=1,
+        waiting_order="uncached_first",
+    )
+    two_waiting_on_a_shared_prefix(s)
+    fail_second_lookup(s)
+    s.test_clock[0] = 100.0
+    with caplog.at_level("ERROR", logger="vllm_neuron.vllm.core.scheduler"):
+        s.schedule()  # must not raise
+    assert "prefix_refresh_s" in s._optional_failed
+    assert any("switched off" in r.getMessage() for r in caplog.records)
+    num_free = s.kv_cache_manager.block_pool.get_num_free_blocks()
+    assert len(free_ids(s)) == len(set(free_ids(s))) == num_free
+    s.test_clock[0] = 200.0
+    s.schedule()  # the failed feature stays off; the others keep running
+    assert "waiting_order" not in s._optional_failed
+
+
+def test_refresh_skips_requests_that_do_not_read_the_prefix_cache(model_dir):
+    s = make_scheduler(model_dir, num_blocks=64, prefix_refresh_s=1)
+    a2 = two_cached_then_waiting(s)
+    a2.skip_reading_prefix_cache = True
+    before = free_ids(s)
+    s.test_clock[0] = 100.0
+    s._refresh_waiting_prefixes()
+    assert free_ids(s) == before
+    assert s.prefix_refresh_blocks_moved == 0

@@ -491,6 +491,7 @@ class NeuronScheduler(Scheduler):
         # request id -> (uncached prompt tokens, scheduler clock when looked up).
         self._uncached_tokens: dict[str, tuple[int, float]] = {}
         self._prefix_refreshed_at: float | None = None
+        self._optional_failed: set[str] = set()
         self.prefix_refresh_blocks_moved = 0
         self._refresh_calls = 0
         self._refresh_seconds = 0.0
@@ -662,6 +663,27 @@ class NeuronScheduler(Scheduler):
                 len(self._waiting_seen),
             )
 
+    def _lookup_enabled(self, req) -> bool:
+        """Whether get_computed_blocks would read the prefix cache for req."""
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return False
+        return not getattr(req, "skip_reading_prefix_cache", False)
+
+    def _run_optional(self, name: str, fn) -> None:
+        """Run one of the optional TTFT features. If it raises, log it once and
+        turn the feature off for the rest of the run instead of failing the
+        engine step."""
+        if name in self._optional_failed:
+            return
+        try:
+            fn()
+        except Exception:
+            self._optional_failed.add(name)
+            logger.exception(
+                "%s failed and is switched off for the rest of this run.", name
+            )
+
     def _order_waiting(self) -> None:
         """waiting_order uncached_first: when no prefill is in progress (a new
         one may start this step), put the waiting requests that have not
@@ -695,7 +717,7 @@ class NeuronScheduler(Scheduler):
             entry = cache.get(req.request_id)
             if entry is None or now - entry[1] >= 5.0:
                 hit_tokens = 0
-                if getattr(manager, "enable_caching", False) and req.block_hashes:
+                if self._lookup_enabled(req) and req.block_hashes:
                     hit_tokens = manager.coordinator.find_longest_cache_hit(
                         req.block_hashes, req.num_tokens - 1
                     )[1]
@@ -738,10 +760,15 @@ class NeuronScheduler(Scheduler):
         # block_id -> block, in the order they go back to the queue. Requests can
         # share prefix blocks (system prompt, a parent's context): such a block
         # is taken off the queue once and ends where the request nearest the
-        # head puts it.
+        # head puts it. Every lookup runs first and the queue is changed only
+        # after all of them, so a failing lookup leaves the queue as it was.
         moved: dict[int, object] = {}
         for req in reversed(list(self.waiting)):
-            if req.num_computed_tokens or not req.block_hashes:
+            if (
+                req.num_computed_tokens
+                or not req.block_hashes
+                or not self._lookup_enabled(req)
+            ):
                 continue
             hit = manager.coordinator.find_longest_cache_hit(
                 req.block_hashes, req.num_tokens - 1
@@ -754,10 +781,11 @@ class NeuronScheduler(Scheduler):
                         and not block.is_null
                         and getattr(block, "pool", None) in (None, pool)
                     ):
-                        if moved.pop(block.block_id, None) is None:
-                            queue.remove(block)
+                        moved.pop(block.block_id, None)
                         moved[block.block_id] = block
         if moved:
+            for block in moved.values():
+                queue.remove(block)
             queue.append_n(list(moved.values()))
             self.prefix_refresh_blocks_moved += len(moved)
         # Its cost on the scheduler thread, logged once a minute.
@@ -2493,9 +2521,9 @@ class NeuronScheduler(Scheduler):
             SchedulerOutput with padded token counts for prefill requests.
         """
         self._reload_control_file()
-        self._update_ttft_guard()
-        self._refresh_waiting_prefixes()
-        self._order_waiting()
+        self._run_optional("ttft_guard", self._update_ttft_guard)
+        self._run_optional("prefix_refresh_s", self._refresh_waiting_prefixes)
+        self._run_optional("waiting_order", self._order_waiting)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
