@@ -3208,13 +3208,17 @@ class NeuronOffloadingConnector(OffloadingConnector):
         """Tokens a prior (HBM plus host hit) must be a multiple of.
 
         Segmented prefill needs a block-aligned prior, as for the HBM prefix cache.
-        With DCP a prefill raises unless its cached length is a multiple of
-        ``decode_context_parallel_size * block_size``: the ownership stride, the
-        tokens of one logical block of a DCP-sharded group.
+        With DCP a prefill raises unless its cached length is a multiple of the
+        ownership stride: the tokens one logical block of the DCP-sharded group spans.
+        Taken from the offloaded groups' spans, not from ``cache_config.block_size``:
+        the engine sets that to the smallest group block size on the scheduler side
+        (16 for a BF16 sliding group beside a 32-token FP8 global group), which would
+        halve the stride.
         """
-        vllm_config = self._vllm_config
-        dcp = vllm_config.parallel_config.decode_context_parallel_size
-        return vllm_config.cache_config.block_size * max(1, dcp)
+        config = self.scheduler.config
+        if config.alignment_tokens is not None:
+            return config.alignment_tokens
+        return max(group.tokens_per_chunk for group in config.kv_group_configs)
 
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
@@ -3227,9 +3231,10 @@ class NeuronOffloadingConnector(OffloadingConnector):
         under DCP: the cut boundary needs the sliding window that ends there, and the
         host may not hold it (loading an absent chunk is an error, not a miss). So the
         lookup is run again with the bound moved down to the last aligned boundary,
-        until its result ends on one. Each run only reads the host index, so the
-        repeat has no side effect. A request whose lookup does not settle in
-        ``_MAX_HIT_LOOKUPS`` runs computes its tokens.
+        until its result ends on one. A run reads the host index and sets up the
+        request's offload state, which a repeat overwrites; it also reports a lookup
+        event and a latency sample, once per run. A request whose lookup does not settle
+        in ``_MAX_HIT_LOOKUPS`` runs computes its tokens.
         """
         scheduler = self.scheduler
         align = self.hit_alignment

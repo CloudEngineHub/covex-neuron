@@ -67,6 +67,8 @@ def test_store_masks_do_not_scale_unsharded_sliding_groups_by_dcp(geometry):
 def test_upstream_scaling_of_the_mask_loses_every_sliding_window(geometry):
     """With the DCP size left at 8, the tail lands at block 8 - 1 and no host hit survives (upstream behaviour)."""
     rig = SchedulerRig(geometry)
+    # The value upstream hands to every group's mask is the engine's DCP size.
+    assert rig.vllm_config.parallel_config.decode_context_parallel_size == 8
     config = rig.offloading.config
     rig.offloading.config = config._replace(dcp_world_size=8)
     request = rig.serve(prompt(0, 288))
@@ -82,7 +84,7 @@ def test_upstream_scaling_of_the_mask_loses_every_sliding_window(geometry):
 
 
 @pytest.mark.parametrize(
-    "length", [33, 64, 65, 95, 96, 100, 128, 255, 256, 257, 288, 289, 300, 321, 400]
+    "length", [1, 31, 32, 33, 64, 65, 95, 96, 100, 128, 255, 256, 257, 288, 289, 300, 321, 400]
 )
 def test_replayed_prompt_hits_up_to_the_last_aligned_boundary(geometry, length):
     """The host hit ends on a multiple of 32 tokens, at most ``num_tokens - 1``, and loads every window."""
@@ -174,7 +176,7 @@ def test_deferred_lookup_is_passed_through(geometry):
     scheduler.get_num_new_matched_tokens = lambda *args, **kwargs: (None, False)
     request = rig.new_request(prompt(3, 100))
     rig.connector.get_num_new_matched_tokens(request, 0)
-    assert rig.lookups == [] or rig.lookups[-1][2:] == (None, False)
+    assert rig.lookups == [(request.request_id, 0, None, False)]
     assert rig.connector.lookup_deferred(request.request_id)
 
 
@@ -207,3 +209,18 @@ def test_group_order_does_not_change_the_hit(geometry):
     replay = rig.serve(tokens)
     (lookup,) = rig.lookups_of(replay)
     assert lookup[1:3] == (0, (300 - 1) // ALIGN * ALIGN)
+
+
+@pytest.mark.parametrize("length", [1, 3, 4, 5, 12, 13, 64, 65, 100, 101, 128, 300])
+def test_without_dcp_the_hit_ends_on_the_last_block_boundary(length):
+    """DCP off: the alignment is one block and the hit ends on the last block boundary."""
+    geometry = Geometry(dcp=1)
+    rig = SchedulerRig(geometry, world_size=1, cpu_bytes_to_use=8 << 20)
+    assert rig.connector.hit_alignment == geometry.block
+    tokens = prompt(length, length)
+    rig.serve(tokens)
+    rig.evict_hbm()
+    replay = rig.serve(tokens)
+    expected = (length - 1) // geometry.block * geometry.block
+    assert rig.lookups_of(replay) == [(replay.request_id, 0, expected, expected > 0)]
+

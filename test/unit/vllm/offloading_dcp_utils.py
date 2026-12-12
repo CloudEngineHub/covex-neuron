@@ -424,6 +424,11 @@ class SchedulerRig:
         )
         self.kv_cache_config = make_kv_cache_config(geometry, num_blocks, specs=specs)
         self.vllm_config.cache_config.num_gpu_blocks = num_blocks
+        # As EngineCore does before it builds the scheduler: the smallest block size of
+        # the groups, not the runner's (global) block size.
+        self.vllm_config.cache_config.block_size = min(
+            group.kv_cache_spec.block_size for group in self.kv_cache_config.kv_cache_groups
+        )
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             self.kv_cache_config, self.vllm_config
         )
