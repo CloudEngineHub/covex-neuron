@@ -2919,6 +2919,38 @@ class NeuronOffloadingConnector(OffloadingConnector):
             self.connector_worker = NeuronOffloadingConnectorWorker(
                 self.connector_worker.spec, vllm_config, kv_cache_config
             )
+        if self.connector_scheduler is not None:
+            self._size_store_masks_by_group_sharding()
+
+    def _size_store_masks_by_group_sharding(self) -> None:
+        """Keep the DCP size out of the store masks of groups that DCP does not shard.
+
+        The upstream offloading scheduler hands ``dcp_world_size`` to the
+        ``reachable_block_mask`` of every group, and a sliding-window group scales
+        its block by it (``block_size * dcp_world_size``). That is right for a
+        DCP-sharded spec, whose logical block spans ``block_size * dcp`` tokens, and
+        wrong for a spec with ``dcp_sharded=False`` (Neuron builds its sliding-window
+        specs so): its block stays ``block_size`` tokens, as in vLLM's own HBM
+        manager (``SingleTypeKVCacheManager.__init__``). With the wrong scale the
+        window comes out as ``window / (block_size * dcp)`` blocks and the tail lands
+        at ``aligned / (block_size * dcp)``, so the wrong blocks are stored and no
+        lookup of a sliding group finds its window.
+
+        Full-attention groups do not read the field, so when no non-full-attention
+        group is DCP-sharded it is replaced by 1. A DCP-sharded one keeps upstream's
+        value (registration refuses that case: ``register_kv_caches``).
+        """
+        scheduler = self.connector_scheduler
+        config = scheduler.config
+        if config.dcp_world_size <= 1:
+            return
+        if any(
+            group.sliding_window_size_in_chunks is not None
+            and group.kv_cache_spec.dcp_sharded
+            for group in config.kv_group_configs
+        ):
+            return
+        scheduler.config = config._replace(dcp_world_size=1)
 
     # ── scheduler side: deferred lookups and failed jobs ────────────────────
 

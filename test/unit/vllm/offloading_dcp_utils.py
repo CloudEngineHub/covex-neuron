@@ -374,3 +374,197 @@ def no_device_sync(monkeypatch):
     from vllm_neuron.vllm.kv_connector import neuron_offloading_connector
 
     monkeypatch.setattr(neuron_offloading_connector, "_NEURON_SYNCHRONIZE", None)
+
+
+# -- Scheduler rig: vLLM's scheduler with the real connector and host manager ---------
+
+EOS_TOKEN_ID = 50256
+
+
+class SchedulerRig:
+    """vLLM's ``Scheduler`` with ``NeuronOffloadingConnector`` and its real host manager.
+
+    No worker runs: every transfer job the scheduler issues is reported complete by
+    all ``world_size`` ranks in the same step, as when each rank copies at once (sync
+    mode). So the host tier holds what the store path chose to store, and a lookup
+    sees what a worker would have copied. ``lookups`` records every call of the
+    connector's ``get_num_new_matched_tokens``: (request id, num_computed_tokens,
+    hit, load_async).
+    """
+
+    def __init__(
+        self,
+        geometry: Geometry,
+        *,
+        num_blocks: int = 2048,
+        world_size: int = 8,
+        extra: dict | None = None,
+        cpu_bytes_to_use: int = 4 << 20,
+        max_num_batched_tokens: int = 4096,
+        specs: list[kci.KVCacheSpec] | None = None,
+    ):
+        from vllm.config import set_current_vllm_config
+        from vllm.utils.hashing import sha256
+        from vllm.v1.core.kv_cache_utils import (
+            get_request_block_hasher,
+            init_none_hash,
+            resolve_kv_cache_block_sizes,
+        )
+        from vllm.v1.core.sched.scheduler import Scheduler
+        from vllm.v1.structured_output import StructuredOutputManager
+
+        self.geometry = geometry
+        self.world_size = world_size
+        self.vllm_config = make_vllm_config(
+            geometry,
+            world_size=world_size,
+            extra=extra,
+            cpu_bytes_to_use=cpu_bytes_to_use,
+            max_num_batched_tokens=max_num_batched_tokens,
+        )
+        self.kv_cache_config = make_kv_cache_config(geometry, num_blocks, specs=specs)
+        self.vllm_config.cache_config.num_gpu_blocks = num_blocks
+        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+            self.kv_cache_config, self.vllm_config
+        )
+        self.scheduler_block_size = scheduler_block_size
+        self.hash_block_size = hash_block_size
+        with set_current_vllm_config(self.vllm_config):
+            self.scheduler = Scheduler(
+                vllm_config=self.vllm_config,
+                kv_cache_config=self.kv_cache_config,
+                structured_output_manager=StructuredOutputManager(self.vllm_config),
+                block_size=scheduler_block_size,
+                hash_block_size=hash_block_size,
+                log_stats=False,
+            )
+        self.connector = self.scheduler.connector
+        self.offloading = self.connector.connector_scheduler
+        self.manager = self.offloading.manager
+        init_none_hash(sha256)
+        self._hasher = get_request_block_hasher(hash_block_size, sha256)
+        self._next_request = 0
+        self.lookups: list[tuple[str, int, int | None, bool]] = []
+        self.stored_jobs: list = []
+        self.load_jobs: list = []
+        # (request id, group index, chunk index) of every chunk a store job took.
+        self.stored_chunks: set[tuple[str, int, int]] = set()
+        original = self.connector.get_num_new_matched_tokens
+
+        def recording(request, num_computed_tokens):
+            result = original(request, num_computed_tokens)
+            self.lookups.append(
+                (request.request_id, num_computed_tokens, result[0], result[1])
+            )
+            return result
+
+        self.connector.get_num_new_matched_tokens = recording
+
+    # requests
+
+    def new_request(self, token_ids: list[int], max_tokens: int = 2):
+        from vllm import SamplingParams
+        from vllm.v1.request import Request
+
+        sampling_params = SamplingParams(max_tokens=max_tokens)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        request = Request(
+            request_id=str(self._next_request),
+            prompt_token_ids=list(token_ids),
+            sampling_params=sampling_params,
+            pooling_params=None,
+            block_hasher=self._hasher,
+        )
+        self._next_request += 1
+        self.scheduler.add_request(request)
+        return request
+
+    # stepping
+
+    def step(self) -> None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+            OffloadingConnectorMetadata,
+        )
+        from vllm.v1.core.sched.output import SchedulerOutput  # noqa: F401
+        from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+        from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
+            NeuronOffloadingWorkerMetadata,
+        )
+
+        scheduler_output = self.scheduler.schedule()
+        meta = scheduler_output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        self.stored_jobs.extend(meta.store_jobs.values())
+        self.load_jobs.extend(meta.load_jobs.values())
+        for job_id, job in meta.store_jobs.items():
+            keys = self.offloading._jobs[job_id].keys
+            req_status = self.offloading._req_status[job.req_id]
+            for group_index, group_state in enumerate(req_status.group_states):
+                for chunk_index, key in enumerate(group_state.offload_keys):
+                    if key in keys:
+                        self.stored_chunks.add((job.req_id, group_index, chunk_index))
+        completed = {
+            job_id: self.world_size for job_id in (*meta.load_jobs, *meta.store_jobs)
+        }
+        finished_recving = {job.req_id for job in meta.load_jobs.values()}
+        req_ids = list(scheduler_output.num_scheduled_tokens)
+        requests = self.scheduler.requests
+        sampled = []
+        for req_id in req_ids:
+            request = requests[req_id]
+            done_prefill = request.num_computed_tokens >= request.num_tokens
+            sampled.append([7] if done_prefill else [])
+        output = ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+            sampled_token_ids=sampled,
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=None,
+            kv_connector_output=KVConnectorOutput(
+                finished_sending=None,
+                finished_recving=finished_recving or None,
+                invalid_block_ids=set(),
+                kv_connector_worker_meta=NeuronOffloadingWorkerMetadata(
+                    completed_jobs=completed
+                ),
+            ),
+        )
+        self.scheduler.update_from_output(scheduler_output, output)
+
+    def busy(self) -> bool:
+        return bool(
+            self.scheduler.requests
+            or self.offloading._jobs
+            or self.scheduler.finished_req_ids
+        )
+
+    def run(self, max_steps: int = 500) -> None:
+        """Step until every request has finished and every transfer job is retired."""
+        for _ in range(max_steps):
+            if not self.busy():
+                return
+            self.step()
+        raise AssertionError("the scheduler did not drain")
+
+    def serve(self, token_ids: list[int], max_tokens: int = 2):
+        """Run one request to its end; returns it."""
+        request = self.new_request(token_ids, max_tokens)
+        self.run()
+        return request
+
+    def evict_hbm(self) -> None:
+        """Forget the HBM prefix cache; the host tier keeps its chunks."""
+        assert self.scheduler.kv_cache_manager.reset_prefix_cache()
+
+    def stored_by_group(self, request) -> dict[int, list[int]]:
+        """Chunk indices a request's store jobs took, per KV cache group."""
+        groups: dict[int, list[int]] = {g: [] for g in range(self.geometry.num_groups)}
+        for req_id, group, chunk in sorted(self.stored_chunks):
+            if req_id == request.request_id:
+                groups[group].append(chunk)
+        return groups
+
+    def lookups_of(self, request) -> list[tuple[str, int, int | None, bool]]:
+        return [row for row in self.lookups if row[0] == request.request_id]
