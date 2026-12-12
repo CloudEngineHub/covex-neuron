@@ -17,9 +17,10 @@ as it runs today without DCP. Read that document first.
 
 Differences between this design and the code:
 
-- The hit alignment (`hit_alignment`) is `block_size * decode_context_parallel_size`,
-  the stride the DCP prefill checks, which equals the `lcm` of the group spans for
-  Ergo. Without DCP it is the block size, so the non-DCP path is unchanged.
+- The hit alignment (`hit_alignment`) is the scheduler's `alignment_tokens`, the
+  span of the full-attention group (the largest group span when there is none):
+  `block_size * decode_context_parallel_size` = 256 for Ergo, the stride the DCP
+  prefill checks. Without DCP it is the block size, so the non-DCP path is unchanged.
 - "Host budget" is confirmed by test T2: for the Ergo-like layout built by
   `get_kv_cache_config_from_groups`, `worker_kv_bytes_per_block` equals the bytes of
   the registered regions for one chunk, in BF16 and in the FP8 layout. The spec
@@ -524,8 +525,11 @@ Date: 2026-12-12. Branch `feat/host-kv-offload-dcp`, based on
   `platform.py`, both sides add a validator) passes the same 127 tests; the
   combined `test/unit` and `contrib/models/ergo/test/unit` selection gives 272
   passed and 3 failed. The same 3 tests fail on the base commit `b1c2124`
-  (`test_runner_group_cp.py`: 3 of 43 tests there), so they are not caused by
-  this branch.
+  (`test_runner_group_cp.py`), so they are not caused by this branch. Their cause
+  was a stale test stand-in, not a runner bug: the runner reads a spec's sharding
+  through `_spec_is_dcp_sharded` (vLLM 0.32), which a bare `SimpleNamespace` lacks,
+  and the test's sliding spec lacked `dcp_sharded=False`, which vLLM 0.32 defaults
+  to True. The stand-in and the spec now match the runner, and the file passes.
 
 ### Not tested
 
