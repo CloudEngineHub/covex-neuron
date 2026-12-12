@@ -3,7 +3,9 @@
 
 Checked: the trace is off by default (no file, no environment read while stepping, the scheduler
 outputs of a run are the same with it on or off); a fake runner with known sleeps gives
-``gap_ms`` and ``run_ms`` that match the injected idle and run times to under 1 ms; the record
+``gap_ms`` and ``run_ms`` that match the injected idle and run times (at least 90% within 1 ms,
+median error under 0.2 ms); ``prev_empty`` marks a gap that began with no request in the engine,
+and the reader leaves such gaps out by default; the record
 fields (kind, rows, tokens, order_waiting_ms) mean what step_trace.py says; a failing trace turns
 itself off and the run goes on; the reader script's percentiles.
 
@@ -143,6 +145,23 @@ def test_records_kind_rows_tokens(model_dir, tmp_path, monkeypatch):
     assert [r["step"] for r in records] == list(range(len(records)))
     assert records[0]["gap_ms"] is None and records[0]["idle_ms"] is None
     assert all(r["gap_ms"] is not None for r in records[1:])
+    assert records[0]["prev_empty"] is None
+    assert all(isinstance(r["prev_empty"], bool) for r in records[1:])
+
+
+def test_prev_empty_marks_a_gap_that_began_with_no_work(model_dir, tmp_path, monkeypatch):
+    s, path = traced(model_dir, tmp_path, monkeypatch)
+    s.add_request(make_request("a", tokens(1, 20), 3))
+    run_until_idle(s)  # the engine ends with no request
+    s.add_request(make_request("b", tokens(2, 20), 3))  # arrives after a pause
+    run_until_idle(s)
+    records = read(path)
+    empties = [i for i, r in enumerate(records) if r["prev_empty"]]
+    # Exactly one step began with an empty engine: the first step of request b.
+    assert len(empties) == 1
+    assert records[empties[0]]["kind"] == "prefill"
+    assert not any(r["prev_empty"] for r in records[1 : empties[0]])
+    assert not any(r["prev_empty"] for r in records[empties[0] + 1 :])
 
 
 def test_step_kind_mixed():
@@ -326,3 +345,22 @@ def test_report_percentiles_by_kind(tmp_path):
     assert summary["prefill"]["gap_ms"]["p50"] == 4.0
     assert summary["all"]["steps"] == 12
     assert summary["decode"]["gap_le_zero_share"] == 0.0
+
+
+def test_report_leaves_out_gaps_that_began_with_no_work():
+    report = load_report()
+    rows = [
+        {"kind": "decode", "gap_ms": 2.0, "prev_empty": False, "sched_ms": 1.0, "run_ms": 5.0},
+        {"kind": "decode", "gap_ms": 4.0, "prev_empty": False, "sched_ms": 1.0, "run_ms": 5.0},
+        {"kind": "prefill", "gap_ms": 30000.0, "prev_empty": True, "sched_ms": 2.0, "run_ms": 9.0},
+    ]
+    default = report.summarise(rows)
+    assert default["all"]["gap_ms"]["n"] == 2
+    assert default["all"]["gap_ms"]["p90"] == pytest.approx(3.8)
+    assert default["all"]["gap_idle_excluded"] == 1
+    assert "gap_ms" not in default["prefill"] and default["prefill"]["steps"] == 1
+    assert default["prefill"]["sched_ms"]["p50"] == 2.0  # other fields keep every step
+    included = report.summarise(rows, include_idle_gaps=True)
+    assert included["all"]["gap_ms"]["n"] == 3
+    assert included["all"]["gap_idle_excluded"] == 0
+    assert included["prefill"]["gap_ms"]["p50"] == 30000.0

@@ -1,11 +1,16 @@
 """Summarise a step trace (VLLM_NEURON_STEP_TRACE) by step kind.
 
-    python3 -I benchmarks/agentx/step_trace_report.py TRACE.jsonl [--skip-first N] [--json]
+    python3 -I benchmarks/agentx/step_trace_report.py TRACE.jsonl [--skip-first N] [--json] [--include-idle-gaps]
 
 For each kind (decode, prefill, mixed) and for all steps, prints the step count and the p50 / p90 of
 gap_ms (host time between two steps), sched_ms (time inside schedule()), order_waiting_ms (the
 waiting-order step inside schedule()), run_ms (schedule end to output back) and update_ms. The record
 fields are defined in vllm_neuron/vllm/core/step_trace.py.
+
+gap_ms of a step whose previous step left the engine with no request (prev_empty true) is the time the
+engine waited for new work (closed-loop pauses), not host overhead. Those gaps are left out of the gap_ms
+statistics by default and counted in "gap_idle_excluded"; --include-idle-gaps keeps them. Their other
+fields are always kept. Only the engine-core process is traced, not the workers (see step_trace.py).
 
 Percentiles interpolate linearly between closest ranks (numpy's default), as score.py does. A null
 value (gap_ms of the first step) is left out of that field. gap_ms can be negative with async
@@ -47,7 +52,15 @@ def load(path: str) -> list[dict]:
     return records
 
 
-def summarise(records: list[dict]) -> dict:
+def gap_values(rows: list[dict], include_idle: bool) -> list[float]:
+    return [
+        r["gap_ms"]
+        for r in rows
+        if r.get("gap_ms") is not None and (include_idle or not r.get("prev_empty"))
+    ]
+
+
+def summarise(records: list[dict], include_idle_gaps: bool = False) -> dict:
     groups: dict[str, list[dict]] = {"all": records}
     for rec in records:
         groups.setdefault(rec.get("kind", "unknown"), []).append(rec)
@@ -55,14 +68,22 @@ def summarise(records: list[dict]) -> dict:
     for kind, rows in groups.items():
         entry: dict = {"steps": len(rows)}
         for field in FIELDS:
-            values = [r[field] for r in rows if r.get(field) is not None]
+            if field == "gap_ms":
+                values = gap_values(rows, include_idle_gaps)
+            else:
+                values = [r[field] for r in rows if r.get(field) is not None]
             if values:
                 entry[field] = {
                     "n": len(values),
                     "p50": percentile(values, 50),
                     "p90": percentile(values, 90),
                 }
-        gaps = [r["gap_ms"] for r in rows if r.get("gap_ms") is not None]
+        entry["gap_idle_excluded"] = (
+            0
+            if include_idle_gaps
+            else sum(1 for r in rows if r.get("gap_ms") is not None and r.get("prev_empty"))
+        )
+        gaps = gap_values(rows, include_idle_gaps)
         if gaps:
             entry["gap_le_zero_share"] = sum(1 for g in gaps if g <= 0) / len(gaps)
         out[kind] = entry
@@ -74,11 +95,16 @@ def main() -> None:
     parser.add_argument("trace")
     parser.add_argument("--skip-first", type=int, default=0, help="drop the first N steps (warmup)")
     parser.add_argument("--json", action="store_true", help="print one JSON object")
+    parser.add_argument(
+        "--include-idle-gaps",
+        action="store_true",
+        help="keep gap_ms of steps that began after the engine had no request (prev_empty)",
+    )
     args = parser.parse_args()
     records = load(args.trace)[args.skip_first :]
     if not records:
         sys.exit("no records")
-    summary = summarise(records)
+    summary = summarise(records, args.include_idle_gaps)
     if args.json:
         print(json.dumps(summary, indent=2))
         return
@@ -95,6 +121,8 @@ def main() -> None:
         print(f"{kind:8} {entry['steps']:>7}  " + "  ".join(cells))
         if "gap_le_zero_share" in entry:
             print(f"{'':8} {'':>7}  gap_ms <= 0 in {entry['gap_le_zero_share']:.1%} of steps (overlapped)")
+        if entry.get("gap_idle_excluded"):
+            print(f"{'':8} {'':>7}  {entry['gap_idle_excluded']} gap_ms left out: engine had no request (prev_empty)")
 
 
 if __name__ == "__main__":

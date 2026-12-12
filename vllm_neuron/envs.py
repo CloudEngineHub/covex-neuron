@@ -55,7 +55,8 @@ if TYPE_CHECKING:
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
     # File the scheduler appends one jsonl record per engine step to (sched_ms, step
-    # time, host gap, kind, rows, tokens). Unset: no trace, no file. See
+    # time, engine gap, kind, rows, tokens; engine-core process only, workers are not
+    # timed). Unset: no trace, no file. See
     # vllm_neuron/vllm/core/step_trace.py.
     VLLM_NEURON_STEP_TRACE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.

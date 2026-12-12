@@ -21,15 +21,28 @@ processed. Fields (``*_ms`` are milliseconds on ``time.perf_counter``):
   flight, as the engine sees it, and so including any step queued ahead of it.
 * ``update_ms``: time inside update_from_output().
 * ``gap_ms``: start of this step's schedule() minus the end of the previous step's
-  update_from_output(): host time between two steps. Negative means schedule() began
+  update_from_output(): engine time between two steps (host gap, unless ``prev_empty``
+  is true: see below). Negative means schedule() began
   before the previous output was processed (async scheduling: the steps overlap).
 * ``idle_ms``: end of this step's schedule() minus the start of the previous step's
   update_from_output(): how long the engine held no step in flight, if it launches at
   once. Negative means this step was launched while the previous one was still running.
   ``gap_ms`` and ``idle_ms`` are null for the first step.
+* ``prev_empty``: true when the previous step's update_from_output() left no waiting and
+  no running request, so the engine had no work until a new request arrived. ``gap_ms``
+  (and ``idle_ms``) of such a step is the time the engine sat idle with nothing to do (a
+  closed-loop client thinking, a pause between runs), not host overhead. Read host gaps
+  from the records where ``prev_empty`` is false; step_trace_report.py does this by
+  default. Null for the first step.
 
-All times are taken in the engine-core process (the one that owns the scheduler), so
-they are what that process can see: they do not say when the device went idle.
+Where it is measured: only the engine-core process, the one that owns the scheduler, is
+instrumented. The worker (rank 0 and the others) is not: nothing is timed inside the model
+runner or on the device. So every time here is what the scheduler process sees, and
+``run_ms`` is the step as the engine sees it (launch to output processed), not device
+time. With async scheduling the engine-core process builds step N+1 while step N is still
+running on the worker; ``gap_ms`` and ``idle_ms`` are then negative or near zero, which
+says the steps overlapped in the engine, and says nothing about whether the device itself
+was idle between them. Gaps on the device need a trace taken in the worker.
 """
 
 import json
@@ -58,11 +71,13 @@ class StepTrace:
         self._pid = os.getpid()
         self._sched_start = 0.0
         self._order_ms = 0.0
-        # id(scheduler_output) -> (output, record, launch perf_counter); the output is
-        # held so that its id cannot be reused while the entry lives.
-        self._pending: dict[int, tuple[object, dict, float]] = {}
+        # id(scheduler_output) -> (output, record, schedule start, schedule end), both
+        # perf_counter; the output is held so that its id cannot be reused while the
+        # entry lives.
+        self._pending: dict[int, tuple[object, dict, float, float]] = {}
         self._prev_update_start: float | None = None
         self._prev_update_end: float | None = None
+        self._prev_empty: bool | None = None
 
     def _fail(self, what: str) -> None:
         self._dead = True
@@ -116,7 +131,10 @@ class StepTrace:
             self._fail("begin_update")
             return None
 
-    def end_update(self, output, started: float | None) -> None:
+    def end_update(
+        self, output, started: float | None, unfinished: int | None = None
+    ) -> None:
+        """``unfinished``: waiting + running requests once this output is processed."""
         if self._dead or started is None:
             return
         try:
@@ -127,6 +145,7 @@ class StepTrace:
             # an overlapped previous step has not been processed yet.
             prev_start = self._prev_update_start
             prev_end = self._prev_update_end
+            prev_empty = self._prev_empty
             if entry is not None:
                 _, rec, sched_start, launched = entry
                 rec["gap_ms"] = (
@@ -135,12 +154,14 @@ class StepTrace:
                 rec["idle_ms"] = (
                     None if prev_start is None else (launched - prev_start) * 1e3
                 )
+                rec["prev_empty"] = prev_empty
                 rec["run_ms"] = (started - launched) * 1e3
                 rec["update_ms"] = (end - started) * 1e3
                 self._file.write(json.dumps(rec, separators=(",", ":")) + "\n")
             # Taken after the trace's own write, so the write is not counted as host gap.
             self._prev_update_start = started
             self._prev_update_end = time.perf_counter()
+            self._prev_empty = None if unfinished is None else unfinished == 0
         except Exception:
             self._fail("end_update")
 

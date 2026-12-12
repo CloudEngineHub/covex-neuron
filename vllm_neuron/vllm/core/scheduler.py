@@ -1021,7 +1021,9 @@ class NeuronScheduler(Scheduler):
         try:
             return self._update_from_output(scheduler_output, model_runner_output)
         finally:
-            trace.end_update(scheduler_output, started)
+            trace.end_update(
+                scheduler_output, started, len(self.waiting) + len(self.running)
+            )
 
     def _update_from_output(self, scheduler_output, model_runner_output):
         """Process output. Additionally, check if we can advance
