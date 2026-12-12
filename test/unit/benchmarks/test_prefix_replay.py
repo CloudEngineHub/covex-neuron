@@ -129,3 +129,36 @@ def test_read_counters(tmp_path):
     c = pr.read_counters(str(tmp_path))
     assert (c["queries"], c["hits"], c["queries_before"]) == (2000.0, 500.0, 1000.0)
     assert pr.read_counters(str(tmp_path / "missing")) is None
+
+
+def test_missing_pyarrow_exits_with_one_line(monkeypatch):
+    import builtins
+
+    real = builtins.__import__
+
+    def fake(name, *a, **k):
+        if name == "pyarrow":
+            raise ImportError("no pyarrow")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", fake)
+    with pytest.raises(SystemExit) as e:
+        pr.load_corpus("nowhere", {"t"})
+    assert "pyarrow" in str(e.value) and "\n" not in str(e.value)
+
+
+def test_verdict_only_for_the_pool_the_run_had(capsys):
+    rows = []
+    for pool in (2_332_374, 3_970_000):
+        rows.append(dict(pool_tokens=pool, window="all", tier2=False, requests=1,
+                         queries=100, hit_rate=0.5, tier2_hit_share=0.0,
+                         evicted_tokens=0, evict_age_p50_s=None, query_gap=0,
+                         diff_vs_counter=0.0))
+    res = dict(run="r", records=1, mapped=1, unmapped=0, rows=rows,
+               counters=dict(queries=100, hits=50, hit_rate=0.5, queries_before=0))
+    pr.print_report(res)
+    out = capsys.readouterr().out
+    assert "pool 2332374: replay 0.500, counter 0.500" in out and "reproduces" in out
+    assert "pool 3970000: replay 0.500, what-if, no device counter to compare" in out
+    assert out.count("reproduces") == 1
+    assert "approximate" in out

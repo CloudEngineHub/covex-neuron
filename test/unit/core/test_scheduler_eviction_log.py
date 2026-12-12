@@ -240,10 +240,12 @@ def test_waited_seconds(model_dir, tmp_path, monkeypatch):
     "options, want_flags, first",
     [
         ({"waiting_order": "fcfs"}, (False, False), "D"),
-        ({"waiting_order": "uncached_first", "waiting_order_age_s": 0}, (False, False), "E"),
+        ({"waiting_order": "uncached_first", "waiting_order_age_s": 0}, (None, False), "E"),
         # Both have waited past the cap: both are promoted. They waited the same
         # time, so the queue order of the earlier passes (E ahead of D) is kept.
-        ({"waiting_order": "uncached_first", "waiting_order_age_s": 25}, (True, True), "E"),
+        # D is admitted last, alone in the queue: no pass covers it, so its flag
+        # is unknown (null), not the stale value of an earlier pass.
+        ({"waiting_order": "uncached_first", "waiting_order_age_s": 25}, (None, True), "E"),
     ],
 )
 def test_aged_promoted_under_uncached_first(
@@ -306,6 +308,33 @@ def test_aged_flag_is_false_under_fcfs(model_dir, tmp_path, monkeypatch):
     s = make_scheduler(model_dir)
     table = queue(s, [("A", 300_000, 1000), ("B", 10_000, 5)])
     assert flags(s, table) == {}  # no ordering pass under fcfs
+
+
+def test_aged_flags_do_not_survive_a_skipped_pass(model_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV, str(tmp_path / "log.jsonl"))
+    s = make_scheduler(model_dir, waiting_order="uncached_first", waiting_order_age_s=900)
+    table = queue(s, [("A", 300_000, 1000), ("B", 10_000, 5)])
+    assert flags(s, table) == {"A": True, "B": False}
+    s.waiting.remove(s.requests["B"])  # one movable request left: the pass is skipped
+    s._order_waiting()
+    assert s._eviction_log._aged == {}
+
+
+def test_aged_promoted_is_unknown_when_no_pass_covered_the_request(
+    model_dir, tmp_path, monkeypatch
+):
+    log = tmp_path / "log.jsonl"
+    monkeypatch.setenv(ENV, str(log))
+    s = make_scheduler(
+        model_dir,
+        max_num_seqs=1,
+        num_seqs_buckets=[1],
+        waiting_order="uncached_first",
+        waiting_order_age_s=900,
+    )
+    finish(s, make_request("P", tokens(1, 64), 1))  # alone in the queue: no pass
+    admits = {x["req"]: x for x in of_type(read(log), "admit")}
+    assert admits["P"]["aged_promoted"] is None
 
 
 # ---------------------------------------------------------------- guard rails

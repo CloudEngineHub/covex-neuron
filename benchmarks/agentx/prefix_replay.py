@@ -17,7 +17,21 @@ Inputs
              optionally, ``metrics_before.txt`` and ``metrics_after.txt`` (server
              metrics scraped around the run; used to print the measured counter hit rate
              next to the replay). May be given several times.
-  --pool-tokens  device pool sizes in tokens (default 2332374 3970000).
+  --pool-tokens  device pool sizes in tokens (default 2332374 3970000). Every size is
+             replayed, but only the size the run actually had is compared with the
+             counters.
+  --run-pool-tokens  the pool size of the recorded runs (default 2332374). The
+             reproduce / does-not-reproduce verdict is printed for this size only; other
+             sizes are labelled "what-if, no device counter to compare".
+
+Approximation in the request-to-corpus mapping (read this before the numbers)
+  The run records do not carry the corpus request they replayed, only its trace id,
+  outer entry index and measured input length. Each record is therefore mapped to the
+  request of the same trace and outer entry whose corpus input length plus a guessed
+  chat-template overhead (``isl_extra = 100`` tokens) is nearest to the recorded input
+  length. The 100 is a guess, not a measurement. In a subagent entry, which holds
+  several inner requests, a wrong pick gives the record the hash ids of a sibling
+  request. This is a likely cause of any gap between the replay and the device counters.
 
 Model (the same rules as the engine's block pool)
   * 64-token blocks. A request's lookup happens when its first token is out
@@ -64,7 +78,13 @@ import sys
 BLOCK = 64
 ALIGN_BLOCKS = 4  # 256 tokens: decode context parallel 8 x 32-token granule
 TOLERANCE = 0.03
-DEFAULT_POOLS = (2_332_374, 3_970_000)
+DEFAULT_RUN_POOL = 2_332_374  # pool of the runs whose counters are compared
+DEFAULT_POOLS = (DEFAULT_RUN_POOL, 3_970_000)
+MAPPING_NOTE = (
+    "mapping is approximate: each record is matched to the corpus request of its trace "
+    "and outer entry by nearest input length plus a guessed 100 chat-template tokens; "
+    "a likely cause of any calibration gap"
+)
 
 
 def _loads(x):
@@ -109,7 +129,10 @@ def load_run(path):
 
 def load_corpus(corpus_dir, wanted):
     """{trace id: {outer entry index: [(input tokens, hash ids)]}} for the wanted traces."""
-    import pyarrow as pa
+    try:
+        import pyarrow as pa
+    except ImportError:
+        sys.exit("prefix_replay.py needs the pyarrow package to read the corpus: pip install pyarrow")
 
     out = {}
     for f in sorted(glob.glob(os.path.join(corpus_dir, "**", "*.arrow"), recursive=True)):
@@ -333,8 +356,9 @@ def run_one(run_dir, corpus_dir, pools, tier2):
     return out
 
 
-def print_report(res):
+def print_report(res, run_pool=DEFAULT_RUN_POOL):
     c = res["counters"]
+    print("\nNote: " + MAPPING_NOTE)
     print("\nrun %s: %d records, %d mapped, %d unmapped" % (
         res["run"], res["records"], res["mapped"], res["unmapped"]))
     if c:
@@ -359,10 +383,15 @@ def print_report(res):
         print("  counter window nearest by query count: %s (gap %+d queries)" % (
             nearest["window"], nearest["query_gap"]))
         for r in base:
-            if r["window"] == nearest["window"]:
-                verdict = "reproduces" if abs(r["diff_vs_counter"]) <= TOLERANCE else "does not reproduce"
-                print("    pool %d: replay %.3f, counter %.3f, diff %+.3f -> %s (tolerance %.2f)" % (
-                    r["pool_tokens"], r["hit_rate"], c["hit_rate"], r["diff_vs_counter"], verdict, TOLERANCE))
+            if r["window"] != nearest["window"]:
+                continue
+            if r["pool_tokens"] != run_pool:
+                print("    pool %d: replay %.3f, what-if, no device counter to compare "
+                      "(the run had pool %d)" % (r["pool_tokens"], r["hit_rate"], run_pool))
+                continue
+            verdict = "reproduces" if abs(r["diff_vs_counter"]) <= TOLERANCE else "does not reproduce"
+            print("    pool %d: replay %.3f, counter %.3f, diff %+.3f -> %s (tolerance %.2f)" % (
+                r["pool_tokens"], r["hit_rate"], c["hit_rate"], r["diff_vs_counter"], verdict, TOLERANCE))
 
 
 def main(argv=None):
@@ -370,12 +399,14 @@ def main(argv=None):
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--run", action="append", required=True)
     ap.add_argument("--pool-tokens", type=int, nargs="+", default=list(DEFAULT_POOLS))
+    ap.add_argument("--run-pool-tokens", type=int, default=DEFAULT_RUN_POOL,
+                    help="pool size of the recorded runs; the only size compared with counters")
     ap.add_argument("--tier2", action="store_true", help="also run with an unbounded second tier")
     ap.add_argument("--json", help="write the results to this file")
     a = ap.parse_args(argv)
     results = [run_one(r, a.corpus, a.pool_tokens, a.tier2) for r in a.run]
     for res in results:
-        print_report(res)
+        print_report(res, a.run_pool_tokens)
     if a.json:
         with open(a.json, "w", encoding="utf-8") as fh:
             json.dump(results, fh, indent=1)

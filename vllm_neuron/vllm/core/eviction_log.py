@@ -21,7 +21,11 @@ is the time since the request was first seen waiting. ``aged_promoted`` is true 
 the waiting order had moved the request ahead because it waited long: under
 ``uncached_first`` it had waited ``waiting_order_age_s`` or more; under ``aged_cost``
 its wait credit (``waiting_order_boost`` x seconds) covered all of its uncached
-tokens (a request with none needs no promotion); under ``fcfs`` it is false. ``prompt_tokens``, ``hit_tokens`` (prefix tokens
+tokens (a request with none needs no promotion); under ``fcfs`` it is false. The flag
+is read from the ordering pass of the same scheduler step; it is ``null`` (unknown) when
+that pass did not run or did not cover the request: a prefill was running, fewer than two
+requests could be moved, or the request had started, been preempted or was deferred.
+``prompt_tokens``, ``hit_tokens`` (prefix tokens
 taken from the cache) and ``uncached_tokens`` (``prompt_tokens - hit_tokens``).
 
 Logging never changes scheduling: the wrappers call the original functions with the same
@@ -58,7 +62,8 @@ class EvictionLog:
         self._allocating = False
         self._ages: list[float] = []
         self._age_unknown = 0
-        # request id -> aged_promoted at the last waiting-order pass.
+        # request id -> aged_promoted at this step's waiting-order pass (emptied
+        # at the start of every pass, so a skipped pass leaves nothing stale).
         self._aged: dict[str, bool] = {}
         self._header_written = False
         self.failed = False
@@ -194,7 +199,11 @@ class EvictionLog:
                     "step": self._step,
                     "req": rid,
                     "waited_s": round(max(0.0, now - seen.get(rid, now)), 3),
-                    "aged_promoted": bool(self._aged.get(rid, False)),
+                    "aged_promoted": (
+                        False
+                        if scheduler.waiting_order == "fcfs"
+                        else self._aged.get(rid)
+                    ),
                     "prompt_tokens": prompt,
                     "hit_tokens": hit,
                     "uncached_tokens": prompt - hit,

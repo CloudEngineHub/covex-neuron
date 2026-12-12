@@ -742,6 +742,9 @@ class NeuronScheduler(Scheduler):
         waited. Requests that have started or been preempted, grammar waiters and deferred requests keep their
         place at the front. A request's uncached count is looked up at most
         every 5 s (one lookup walks its block hashes)."""
+        if self._eviction_log is not None:
+            # Flags of an earlier pass are stale once this step skips the pass.
+            self._eviction_log.note_waiting_order({})
         if self.waiting_order == "fcfs" or len(self.waiting) < 2:
             return
         if self.has_prefill_in_running:
