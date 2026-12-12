@@ -520,7 +520,7 @@ class NeuronScheduler(Scheduler):
         self._logged_decode_steps: int | None = None
         self._clock = time.monotonic
         # Optional control file (VLLM_NEURON_SCHEDULER_CONTROL_FILE) for
-        # benchmark sweeps: the three options above are read from it again
+        # benchmark sweeps: the options above are read from it again
         # while the server runs, so one server start serves several settings.
         # Step times are then measured from the start, so that a target set
         # later has measurements at once.
@@ -661,17 +661,10 @@ class NeuronScheduler(Scheduler):
             self.decode_target_s or self.ttft_guard_target_s or self._control_file
         )
 
-    def _update_ttft_guard(self) -> None:
-        """ttft_guard_s: track when each waiting request was first seen and
-        switch the guard on while the oldest has waited ttft_guard_s or more."""
-        if (
-            not self.ttft_guard_s
-            and not self.waiting_order_age_s
-            and self.waiting_order != "aged_cost"
-        ):
-            self._waiting_seen = {}
-            self._ttft_guard_on = False
-            return
+    def _track_waiting(self) -> None:
+        """Remember when each waiting request that has not started was first
+        seen; drop the ones that left. Kept under every waiting_order, so that
+        a control-file flip to aged_cost finds the waits already counted."""
         now = self._clock()
         seen = self._waiting_seen
         self._waiting_seen = {
@@ -679,6 +672,12 @@ class NeuronScheduler(Scheduler):
             for req in self.waiting
             if req.num_computed_tokens == 0
         }
+
+    def _update_ttft_guard(self) -> None:
+        """ttft_guard_s: track when each waiting request was first seen and
+        switch the guard on while the oldest has waited ttft_guard_s or more."""
+        self._track_waiting()
+        now = self._clock()
         if not self.ttft_guard_s:
             self._ttft_guard_on = False
             return
@@ -715,12 +714,12 @@ class NeuronScheduler(Scheduler):
             )
 
     def _order_waiting(self) -> None:
-        """waiting_order uncached_first: when no prefill is in progress (a new
-        one may start this step), put the waiting requests that have not
-        started in order of uncached prompt tokens, after any request waiting
-        waiting_order_age_s or more (oldest first). aged_cost: order by
-        uncached tokens minus waiting_order_boost x seconds waited. Requests that have started
-        or been preempted, grammar waiters and deferred requests keep their
+        """waiting_order uncached_first / aged_cost: when no prefill is in
+        progress (a new one may start this step), put the waiting requests that
+        have not started in order. uncached_first: by uncached prompt tokens,
+        after any request waiting waiting_order_age_s or more (oldest first).
+        aged_cost: by uncached tokens minus waiting_order_boost x seconds
+        waited. Requests that have started or been preempted, grammar waiters and deferred requests keep their
         place at the front. A request's uncached count is looked up at most
         every 5 s (one lookup walks its block hashes)."""
         if self.waiting_order == "fcfs" or len(self.waiting) < 2:
@@ -742,6 +741,10 @@ class NeuronScheduler(Scheduler):
                 fixed.append(req)
         if len(movable) < 2:
             return
+        if "ttft_guard" in self._optional_failed:
+            # The waits are normally kept by _update_ttft_guard; without it
+            # they would stay empty and aged_cost would never age.
+            self._track_waiting()
         cache = self._uncached_tokens
         live = {}
         for req in movable:
@@ -842,7 +845,7 @@ class NeuronScheduler(Scheduler):
 
     def _reload_control_file(self) -> None:
         """Re-read the control file at most once a second, when its mtime has
-        changed. Lines are key=value for the three scheduler options; a key
+        changed. Lines are key=value for the scheduler options; a key
         not in the file takes its start-up value, so an empty file restores
         them. A missing file or a bad value keeps the current options."""
         if not self._control_file:

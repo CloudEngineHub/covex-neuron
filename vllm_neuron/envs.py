@@ -51,8 +51,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_WAITING_ORDER: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
-    # Path of a key=value file the scheduler re-reads for the three options
-    # above while the server runs (benchmark sweeps). See NeuronScheduler.
+    # Path of a key=value file the scheduler re-reads for the scheduler
+    # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8

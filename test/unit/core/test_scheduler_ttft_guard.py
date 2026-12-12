@@ -405,7 +405,7 @@ def test_guard_off_by_default_keeps_target(model_dir):
     s.add_request(make_request("w", tokens(1, 64), 4))
     s.test_clock[0] = 10_000.0
     s._update_ttft_guard()
-    assert not s._ttft_guard_on and s._waiting_seen == {}
+    assert not s._ttft_guard_on
     assert s._decode_steps_this_turn() == 5
 
 
@@ -828,7 +828,57 @@ def test_waiting_seen_kept_under_aged_cost(model_dir):
     assert s._waiting_seen == {"B": 5.0}
     s.waiting_order = "fcfs"
     s._update_ttft_guard()
-    assert s._waiting_seen == {}
+    assert set(s._waiting_seen) == {"B"}  # waits are tracked under fcfs too
+
+
+def test_flip_from_fcfs_keeps_the_wait_already_spent(model_dir):
+    s = make_scheduler(model_dir)  # fcfs, no age, no guard
+    assert (s.ttft_guard_s, s.waiting_order_age_s) == (0, 0)
+    s.add_request(make_request("A", tokens(1, 20), 1))
+    s.test_clock[0] = 5.0
+    s._update_ttft_guard()
+    s.waiting_order, s.waiting_order_boost = "aged_cost", 1000.0
+    s.test_clock[0] = 500.0
+    s._update_ttft_guard()
+    assert s._waiting_seen == {"A": 5.0}
+
+
+def test_aged_cost_ages_when_the_guard_feature_failed(model_dir):
+    s = aged(model_dir)
+    s._optional_failed.add("ttft_guard")
+    s.test_clock[0] = 0.0
+    s.add_request(make_request("A", tokens(1, 20), 1))
+    s.add_request(make_request("X", tokens(2, 20), 1))
+    table = {"A": 90_000, "X": 10}
+    assert order(s, table) == ["X", "A"]
+    s.waiting.remove_request(s.waiting.peek_request())  # X is scheduled
+    s.test_clock[0] = 100.0
+    s.add_request(make_request("B", tokens(3, 20), 1))
+    table = {"A": 90_000, "B": 10}
+    # A has waited 100 s: 90,000 - 100,000 < 10; B is new.
+    assert order(s, table) == ["A", "B"]
+
+
+def test_aged_cost_with_age_s_set_and_old_requests(model_dir):
+    # waiting_order_age_s is ignored: no tuple/float key mix, order is by cost.
+    s = aged(model_dir, waiting_order_age_s=900)
+    table = queue(
+        s, [("A", 90_000, 950), ("B", 5_000, 10), ("C", 100_000, 700), ("D", 10, 0)]
+    )
+    # costs: A -860,000  B -5,000  C -600,000  D 10
+    assert order(s, table) == ["A", "C", "B", "D"]
+
+
+def test_aged_cost_with_lookups_disabled_uses_prompt_length(model_dir, monkeypatch):
+    s = aged(model_dir)
+    monkeypatch.setattr(s, "_lookup_enabled", lambda req: False)
+    s.add_request(make_request("A", tokens(1, 40), 1))
+    s.add_request(make_request("B", tokens(2, 20), 1))
+    s.test_clock[0] = 1.0
+    s._update_ttft_guard()
+    s._order_waiting()
+    assert [r.request_id for r in s.waiting] == ["B", "A"]
+    assert s._uncached_tokens["A"][0] == 40
 
 
 def test_control_file_flip_to_aged_cost(model_dir, tmp_path, monkeypatch, caplog):
