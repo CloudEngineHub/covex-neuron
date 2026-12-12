@@ -471,3 +471,125 @@ def test_mixed_workload_drains_with_both_options(
     want, got = drain(s, async_scheduling)
     assert got == want
     assert s.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+# ---------------------------------------------------------------- waiting order
+
+
+def first_new_prefills(s, n, max_steps=200):
+    """Run steps until n requests have had a first prefill step; ids in order."""
+    order = []
+
+    def record(out):
+        for nr in out.scheduled_new_reqs:
+            order.append(nr.req_id)
+
+    for _ in range(max_steps):
+        if len(order) >= n:
+            break
+        s.test_clock[0] += 1.0
+        step(s, record)
+    return order
+
+
+def cached_a_then_queue(s):
+    """A (320 tokens) finishes and stays cached; then X (600 new tokens) and A2
+    (A + 32 tokens: 32 uncached) wait, X first."""
+    a_tokens = tokens(1, 320)
+    finish(s, make_request("A", a_tokens, 1))
+    s.add_request(make_request("X", tokens(3, 600), 1))
+    s.add_request(make_request("A2", a_tokens + [5] * 32, 1))
+
+
+def test_order_fcfs_by_default(model_dir):
+    s = make_scheduler(model_dir)
+    assert s.waiting_order == "fcfs"
+    cached_a_then_queue(s)
+    assert first_new_prefills(s, 2) == ["X", "A2"]
+
+
+def test_uncached_first_runs_the_cached_turn_first(model_dir):
+    s = make_scheduler(model_dir, waiting_order="uncached_first")
+    cached_a_then_queue(s)
+    assert first_new_prefills(s, 2) == ["A2", "X"]
+
+
+def test_age_bound_puts_the_old_request_first(model_dir):
+    s = make_scheduler(
+        model_dir, waiting_order="uncached_first", waiting_order_age_s=10
+    )
+    a_tokens = tokens(1, 320)
+    finish(s, make_request("A", a_tokens, 1))
+    s.add_request(make_request("X", tokens(3, 600), 1))
+    # X is seen waiting at t=0, A2 arrives 10 s later: X has waited 10 s and goes first.
+    s.test_clock[0] = 0.0
+    s._update_ttft_guard()
+    s.test_clock[0] = 10.0
+    s.add_request(make_request("A2", a_tokens + [5] * 32, 1))
+    s._update_ttft_guard()
+    s._order_waiting()
+    assert [r.request_id for r in s.waiting] == ["X", "A2"]
+    # Without the bound, A2 (32 uncached tokens) goes first.
+    s.waiting_order_age_s = 0.0
+    s._order_waiting()
+    assert [r.request_id for r in s.waiting] == ["A2", "X"]
+
+
+def test_order_waits_while_a_prefill_is_in_progress(model_dir):
+    s = make_scheduler(model_dir, waiting_order="uncached_first")
+    a_tokens = tokens(1, 320)
+    finish(s, make_request("A", a_tokens, 1))
+    s.add_request(make_request("L", tokens(4, 1024), 1))
+    step(s)  # L's first chunk: a prefill is in progress
+    s.add_request(make_request("X", tokens(3, 600), 1))
+    s.add_request(make_request("A2", a_tokens + [5] * 32, 1))
+    s._order_waiting()
+    assert [r.request_id for r in s.waiting] == ["X", "A2"]
+
+
+def test_bad_order_rejected(model_dir):
+    with pytest.raises(ValueError):
+        make_scheduler(model_dir, waiting_order="lifo")
+    with pytest.raises(ValueError):
+        make_scheduler(model_dir, waiting_order_age_s=-1)
+
+
+def test_order_from_env_and_control_file(model_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_WAITING_ORDER", "uncached_first")
+    monkeypatch.setenv("VLLM_NEURON_WAITING_ORDER_AGE_S", "900")
+    s = make_scheduler(model_dir)
+    assert (s.waiting_order, s.waiting_order_age_s) == ("uncached_first", 900)
+    monkeypatch.delenv("VLLM_NEURON_WAITING_ORDER")
+    monkeypatch.delenv("VLLM_NEURON_WAITING_ORDER_AGE_S")
+    ctl = ControlFile(tmp_path / "control")
+    monkeypatch.setenv("VLLM_NEURON_SCHEDULER_CONTROL_FILE", str(ctl.path))
+    s = make_scheduler(model_dir)
+    ctl.write("waiting_order = uncached_first\nwaiting_order_age_s = 600\n")
+    s.test_clock[0] = 10.0
+    s._reload_control_file()
+    assert (s.waiting_order, s.waiting_order_age_s) == ("uncached_first", 600)
+    ctl.write("waiting_order = sideways\n")  # bad: keeps the current options
+    s.test_clock[0] = 20.0
+    s._reload_control_file()
+    assert s.waiting_order == "uncached_first"
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("num_blocks", [2048, 400])
+@pytest.mark.parametrize("age_s", [0, 3])
+def test_mixed_workload_drains_with_uncached_first(
+    model_dir, async_scheduling, num_blocks, age_s
+):
+    s = make_scheduler(
+        model_dir,
+        num_blocks=num_blocks,
+        async_scheduling=async_scheduling,
+        prefill_chunks_per_decode_step=1,
+        decode_target_ms=200,
+        prefix_refresh_s=0.5,
+        waiting_order="uncached_first",
+        waiting_order_age_s=age_s,
+    )
+    want, got = drain(s, async_scheduling)
+    assert got == want
+    assert s.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1

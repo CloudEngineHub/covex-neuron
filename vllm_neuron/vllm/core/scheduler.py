@@ -474,7 +474,22 @@ class NeuronScheduler(Scheduler):
             "ttft_guard_target_ms": _scheduler_option(
                 neuron_config, "ttft_guard_target_ms", 0.0
             ),
+            # waiting_order "uncached_first": when a new prefill may start, the
+            # waiting requests that have not started are ordered by the prompt
+            # tokens they still have to compute (fewest first; FCFS among
+            # equals). A request whose prefix is still cached goes before its
+            # prefix is evicted, and the prefill slot does the least work per
+            # request (SGLang shortest-prefill-first, TensorRT-LLM
+            # shortest_uncached_first). waiting_order_age_s > 0 bounds the
+            # starvation: requests waiting that long go first, oldest first.
+            # "fcfs" (default) keeps the arrival order.
+            "waiting_order": _scheduler_option(neuron_config, "waiting_order", "fcfs"),
+            "waiting_order_age_s": _scheduler_option(
+                neuron_config, "waiting_order_age_s", 0.0
+            ),
         }
+        # request id -> (uncached prompt tokens, scheduler clock when looked up).
+        self._uncached_tokens: dict[str, tuple[int, float]] = {}
         self._prefix_refreshed_at: float | None = None
         self.prefix_refresh_blocks_moved = 0
         self._refresh_calls = 0
@@ -547,6 +562,14 @@ class NeuronScheduler(Scheduler):
         if not target_ms >= 0:
             raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
         refresh_s = float(options.get("prefix_refresh_s", 0.0))
+        order = str(options.get("waiting_order", "fcfs")).strip().lower()
+        if order not in ("fcfs", "uncached_first"):
+            raise ValueError(
+                f"waiting_order must be fcfs or uncached_first, got {order!r}"
+            )
+        order_age_s = float(options.get("waiting_order_age_s", 0.0))
+        if not order_age_s >= 0:
+            raise ValueError(f"waiting_order_age_s must be >= 0, got {order_age_s}")
         guard_s = float(options.get("ttft_guard_s", 0.0))
         guard_target_ms = float(options.get("ttft_guard_target_ms", 0.0))
         for key, value in (
@@ -562,6 +585,8 @@ class NeuronScheduler(Scheduler):
         self.prefix_refresh_s = refresh_s
         self.ttft_guard_s = guard_s
         self.ttft_guard_target_s = guard_target_ms / 1e3
+        self.waiting_order = order
+        self.waiting_order_age_s = order_age_s
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -586,6 +611,14 @@ class NeuronScheduler(Scheduler):
                 "free queue every %g s (prefix_refresh_s).",
                 self.prefix_refresh_s,
             )
+        if self.waiting_order != "fcfs":
+            logger.info(
+                "Waiting requests ordered %s when a prefill may start%s.",
+                self.waiting_order,
+                f", after those waiting {self.waiting_order_age_s:g} s or more"
+                if self.waiting_order_age_s
+                else "",
+            )
         if self.ttft_guard_s:
             logger.info(
                 "TTFT guard: while a request has waited %g s or more, decode turns "
@@ -604,7 +637,7 @@ class NeuronScheduler(Scheduler):
     def _update_ttft_guard(self) -> None:
         """ttft_guard_s: track when each waiting request was first seen and
         switch the guard on while the oldest has waited ttft_guard_s or more."""
-        if not self.ttft_guard_s:
+        if not self.ttft_guard_s and not self.waiting_order_age_s:
             self._waiting_seen = {}
             self._ttft_guard_on = False
             return
@@ -615,6 +648,9 @@ class NeuronScheduler(Scheduler):
             for req in self.waiting
             if req.num_computed_tokens == 0
         }
+        if not self.ttft_guard_s:
+            self._ttft_guard_on = False
+            return
         oldest = min(self._waiting_seen.values(), default=now)
         on = now - oldest >= self.ttft_guard_s
         if on != self._ttft_guard_on:
@@ -625,6 +661,59 @@ class NeuronScheduler(Scheduler):
                 now - oldest,
                 len(self._waiting_seen),
             )
+
+    def _order_waiting(self) -> None:
+        """waiting_order uncached_first: when no prefill is in progress (a new
+        one may start this step), put the waiting requests that have not
+        started in order of uncached prompt tokens, after any request waiting
+        waiting_order_age_s or more (oldest first). Requests that have started
+        or been preempted, grammar waiters and deferred requests keep their
+        place at the front. A request's uncached count is looked up at most
+        every 5 s (one lookup walks its block hashes)."""
+        if self.waiting_order == "fcfs" or len(self.waiting) < 2:
+            return
+        if self.has_prefill_in_running:
+            return
+        manager = self.kv_cache_manager
+        now = self._clock()
+        fixed, movable = [], []
+        for req in self.waiting:
+            if (
+                req.num_computed_tokens == 0
+                and req.num_preemptions == 0
+                and not self._is_structured_output_grammar_waiter(req)
+                and req not in self.deferred_waiting
+            ):
+                movable.append(req)
+            else:
+                fixed.append(req)
+        if len(movable) < 2:
+            return
+        cache = self._uncached_tokens
+        live = {}
+        for req in movable:
+            entry = cache.get(req.request_id)
+            if entry is None or now - entry[1] >= 5.0:
+                hit_tokens = 0
+                if getattr(manager, "enable_caching", False) and req.block_hashes:
+                    hit_tokens = manager.coordinator.find_longest_cache_hit(
+                        req.block_hashes, req.num_tokens - 1
+                    )[1]
+                entry = (req.num_prompt_tokens - hit_tokens, now)
+            live[req.request_id] = entry
+        self._uncached_tokens = live
+        age = self.waiting_order_age_s
+        seen = self._waiting_seen
+
+        def key(req):
+            waited = now - seen.get(req.request_id, now)
+            if age and waited >= age:
+                return (0, -waited)
+            return (1, live[req.request_id][0])
+
+        movable.sort(key=key)  # stable: FCFS among equals
+        self.waiting.clear()
+        self.waiting.extend(fixed + movable)
 
     def _refresh_waiting_prefixes(self) -> None:
         """prefix_refresh_s: move the free cached blocks of every waiting
@@ -748,7 +837,8 @@ class NeuronScheduler(Scheduler):
         logger.info(
             "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
-            "ttft_guard_s=%g ttft_guard_target_ms=%g",
+            "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
+            "waiting_order_age_s=%g",
             self._control_file,
             new[0],
             new[1],
@@ -756,6 +846,8 @@ class NeuronScheduler(Scheduler):
             self.prefix_refresh_s,
             self.ttft_guard_s,
             self.ttft_guard_target_s * 1e3,
+            self.waiting_order,
+            self.waiting_order_age_s,
         )
         self._log_scheduler_options()
 
@@ -2403,6 +2495,7 @@ class NeuronScheduler(Scheduler):
         self._reload_control_file()
         self._update_ttft_guard()
         self._refresh_waiting_prefixes()
+        self._order_waiting()
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
