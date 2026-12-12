@@ -492,3 +492,129 @@ comparison of the cold run and the host-hit run.
    the feasibility note, greedy equality, stall of running decodes.
 9. Follow-ups after the first A/B: async mode under DCP, the FP8 layout on the
    device, a host tier shared by the DCP ranks for sliding tails.
+
+## Status
+
+Date: 2026-12-12. Branch `feat/host-kv-offload-dcp`, based on
+`sync/vllm-neuron-0.32`. Nothing in this document has run on a device.
+
+### What works on the CPU
+
+- The 127 offloading tests in `test/unit/vllm/test_offloading_dcp_*.py` pass.
+  They cover the worker (T1), registration and sizing (T2), the scheduler with
+  upstream's real `Scheduler` and `CPUOffloadingManager` (T3), and the platform
+  checks (T4).
+- Per-rank store and load round-trip with byte-identical pages, for a global
+  (striped) group and for replicated sliding groups, with plain and staged copy
+  plans, in the BF16 layout and in the FP8 carrier layout.
+- The store mask of an unsharded sliding group does not use the DCP size, so a
+  tail is stored at the right block indexes.
+- The hit ends on a multiple of 256 (the DCP ownership stride), is at most
+  `num_tokens - 1`, and every key of the hit, global chunks and sliding tails,
+  is found by `prepare_load`. The test runs 12 prompt lengths without DCP and a
+  range of lengths with DCP 8.
+- The hit alignment comes from the offloaded groups' spans, not from
+  `cache_config.block_size`, which the engine core sets to the smallest group
+  block size (16 in the FP8 layout).
+- Every uncovered combination is refused at start-up with its own error: async
+  mode, `blocks_per_chunk` other than 1, `canonical_layout`, pipeline
+  parallelism, prefill context parallelism, vLLM data parallelism,
+  `MultiConnector`, and a DCP-sharded sliding group.
+- The branch merged with `exp/fp8-global-kv-032` (one conflict, in
+  `platform.py`, both sides add a validator) passes the same 127 tests; the
+  combined `test/unit` and `contrib/models/ergo/test/unit` selection gives 272
+  passed and 3 failed. The same 3 tests fail on the base commit `b1c2124`
+  (`test_runner_group_cp.py`: 3 of 43 tests there), so they are not caused by
+  this branch.
+
+### Not tested
+
+- The device copy path: DMA ordering, the drain before a copy, copy rates.
+- Failure, preemption and partial rank completion while a copy job is in flight;
+  a deferred store, and a sliding tail whose blocks are freed before its store.
+- The FP8 carrier layout as the real runner builds it (the tests use a
+  fake layout with the same ratios), and the real stripe and slot ownership.
+- The `--kv-offloading-size` redirect end to end (the platform tests call
+  `_validate_dcp_config` on a stand-in config).
+- A prompt whose length is an exact multiple of 256.
+- On the FP8 branch, `_check_dcp_groups` on the carrier spec subclass. It fails
+  closed (a refusal), so a failure shows at start-up.
+- Sync-mode stall of running decodes during a large load.
+
+### Device checklist
+
+Run in this order; each step needs the one before it. Read each result before
+the next step.
+
+1. Start-up. The server starts with the flags below. The log shows the offload
+   registration line with 32 regions, and no refusal. If a refusal appears, its
+   message names the setting.
+2. On the runner: the stride the runner checks (`cache_config.block_size` times
+   DCP on the worker side) equals the 256 that `hit_alignment` returns. Check it
+   in BF16 and in the FP8 layout.
+3. Bandwidth probe. Time a store and a load of a known number of blocks per rank
+   (for example 1,024 global blocks and the matching sliding tails) with
+   `verify` off. Report bytes per second per rank and in total, and the
+   per-block call rate. A 125K hit is up to 17 thousand copy calls per rank, so
+   the probe decides whether sync mode can show a gain or whether batched copies
+   are needed first.
+4. Byte-identity cycle with `"verify": true` and `"verify_host_hash": true`:
+   1. Send a 4,096-token prompt (prefill).
+   2. Evict it from HBM: send enough other prompts to push it out of the
+      prefix cache.
+   3. Check that the stores reached the host (`vllm:kv_offload_store_bytes`
+      grows; the per-request tail count is logged).
+   4. Send the same prompt again. Check `vllm:external_prefix_cache_hits`
+      grows by a multiple of 256 and `vllm:kv_offload_load_bytes` grows.
+   5. `verify` must log no `offload verify mismatch`, and `verify_host_hash` no
+      `offload host hash mismatch`. Compare the byte totals of the copies.
+   6. Repeat with prompt lengths of 255, 256, 257, 2,304 and 4,096, and with a
+      200K prompt.
+5. Greedy identity. With `temperature 0`, generate 256 tokens for the same
+   prompts with and without a host hit (cold run against host-hit run). The
+   token ids must be equal. Run it also with the tier off, as the reference.
+6. Decode stall. Run a decode load and send a long prompt that hits the host
+   tier; record the p90 inter-token latency of the running decodes during the
+   load.
+7. A/B at concurrency 24 for one hour: the same trace, tier off against tier on
+   (same flags otherwise). Report p90 tokens per second per user, total tokens
+   per second per chip, and the host hit rate. Stop at the first mismatch in
+   step 4 or 5.
+8. Repeat steps 4 and 5 in the FP8 layout after the FP8 branch is merged.
+
+### Serve flags
+
+The Ergo command in `contrib/models/ergo/README.md` with the tier added. Host
+memory is `cpu_bytes_to_use` in bytes for the whole engine (all 64 ranks,
+staging included):
+
+```bash
+vllm serve /path/to/Ergo --tokenizer /path/to/ergo-tok --served-model-name ergo \
+    --tensor-parallel-size 64 --decode-context-parallel-size 8 \
+    --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 32 \
+    --enable-chunked-prefill --enable-prefix-caching \
+    --kv-cache-dtype auto --gpu-memory-utilization 0.86 \
+    --kv-transfer-config '{
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+            "cpu_bytes_to_use": 274877906944,
+            "xfer_mode": "sync",
+            "verify": true,
+            "verify_host_hash": true}}' \
+    --additional-config '{"neuron_config": { ...as in the README... }}' \
+    --port 8000
+```
+
+- `verify` and `verify_host_hash` are for the checks in steps 4 and 5. Remove
+  both for steps 6 and 7.
+- The platform redirects `OffloadingConnector` to the Neuron connector.
+- `xfer_mode` `sync` is the only mode that DCP accepts; `auto` also gives
+  `sync`. Do not set `blocks_per_chunk`, `block_size` or `canonical_layout`.
+- For the FP8 layout, add `--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers
+  sliding_window --distributed-executor-backend mp` (the FP8 branch's
+  requirements).
+- The host-tier size per rank is `(cpu_bytes_to_use - 64 x staging) / 64`; see
+  the sizing section of
+  [CPU KV offloading how-to](../../guides/how-to-cpu-kv-offloading.md).
