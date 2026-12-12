@@ -9,10 +9,22 @@ myst:
 
 # CPU KV offloading with DCP: design
 
-Status: design for the change on branch `feat/host-kv-offload-dcp`. Nothing in
-this document is implemented yet. It extends
+Status: implemented on branch `feat/host-kv-offload-dcp` (changes C1 to C7 and the
+CPU tests T1 to T4 below). It has not run on a device: the on-device checks of
+"Implementation order" step 8 are still open. It extends
 [CPU KV offloading design](cpu-kv-offloading.md), which describes the connector
 as it runs today without DCP. Read that document first.
+
+Differences between this design and the code:
+
+- The hit alignment (`hit_alignment`) is `block_size * decode_context_parallel_size`,
+  the stride the DCP prefill checks, which equals the `lcm` of the group spans for
+  Ergo. Without DCP it is the block size, so the non-DCP path is unchanged.
+- "Host budget" is confirmed by test T2: for the Ergo-like layout built by
+  `get_kv_cache_config_from_groups`, `worker_kv_bytes_per_block` equals the bytes of
+  the registered regions for one chunk, in BF16 and in the FP8 layout. The spec
+  rounds the chunk bytes of all ranks up to its page alignment, which does not
+  change a real Ergo chunk (256 KiB x 64 ranks).
 
 Today the platform refuses CPU KV offloading when decode-context parallelism
 (DCP) is on (`NeuronPlatform._validate_dcp_config`, `platform.py`). This design
