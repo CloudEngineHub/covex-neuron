@@ -435,11 +435,11 @@ class NeuronScheduler(Scheduler):
         # hidden for that step), so each decode waits at most N chunks. The
         # prefill work is the same; it finishes later. 0 (default) keeps the
         # old behaviour.
-        # Decode steps to run each time the decodes get their turn (merlin's
-        # prefill_every): a decoding request's time per token is about
+        # Decode steps to run each time the decodes get their turn (the
+        # interleave multiplier): a decoding request's time per token is about
         # (N x chunk + M x decode step) / M, so M > 1 lowers it at the cost of a
         # slower prefill. 1 (default) is one decode step per turn.
-        # decode_target_ms > 0 (merlin's decode_target_ms): choose the decode
+        # decode_target_ms > 0: choose the decode
         # steps per turn from measured step times, so that a decoding request's
         # time per token, (N x prefill step + M x decode step) / M, stays within
         # the target. decode_steps_per_prefill is the floor, 16 the cap; until
