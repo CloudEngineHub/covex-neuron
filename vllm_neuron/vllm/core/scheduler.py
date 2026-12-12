@@ -454,7 +454,32 @@ class NeuronScheduler(Scheduler):
             "decode_target_ms": _scheduler_option(
                 neuron_config, "decode_target_ms", 0.0
             ),
+            # prefix_refresh_s > 0: at most this often, move the cached blocks of
+            # the waiting requests' prompt prefixes that no request holds to the
+            # most-recently-used end of the free queue, so LRU eviction takes the
+            # prefixes of conversations with no request waiting first. Under a
+            # long queue (AgentX c24: ~24 waiting, ~1,000 s each) the pool turns
+            # over before a request reaches the front, and its prefix, cached
+            # when its previous turn ended, is gone. Eviction order only: no
+            # block is held, the free count does not change.
+            "prefix_refresh_s": _scheduler_option(
+                neuron_config, "prefix_refresh_s", 0.0
+            ),
+            # ttft_guard_s > 0: while the oldest waiting request (no token
+            # computed yet) has waited at least this long, the decode turns use
+            # ttft_guard_target_ms in place of decode_target_ms (0: the floor,
+            # decode_steps_per_prefill), so the prefill gets a larger share of
+            # the time until the queue is younger again.
+            "ttft_guard_s": _scheduler_option(neuron_config, "ttft_guard_s", 0.0),
+            "ttft_guard_target_ms": _scheduler_option(
+                neuron_config, "ttft_guard_target_ms", 0.0
+            ),
         }
+        self._prefix_refreshed_at: float | None = None
+        self.prefix_refresh_blocks_moved = 0
+        # request id -> scheduler clock when first seen waiting (ttft_guard_s).
+        self._waiting_seen: dict[str, float] = {}
+        self._ttft_guard_on = False
         self._set_scheduler_options(self._startup_scheduler_options)
         # Prefill-chunk steps scheduled since the decodes last had their turn,
         # and interleaved decode steps run in the current turn.
@@ -518,9 +543,22 @@ class NeuronScheduler(Scheduler):
             raise ValueError(f"decode_steps_per_prefill must be >= 1, got {m}")
         if not target_ms >= 0:
             raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
+        refresh_s = float(options.get("prefix_refresh_s", 0.0))
+        guard_s = float(options.get("ttft_guard_s", 0.0))
+        guard_target_ms = float(options.get("ttft_guard_target_ms", 0.0))
+        for key, value in (
+            ("prefix_refresh_s", refresh_s),
+            ("ttft_guard_s", guard_s),
+            ("ttft_guard_target_ms", guard_target_ms),
+        ):
+            if not value >= 0:
+                raise ValueError(f"{key} must be >= 0, got {value}")
         self.prefill_chunks_per_decode_step = n
         self.decode_steps_per_prefill = m
         self.decode_target_s = target_ms / 1e3
+        self.prefix_refresh_s = refresh_s
+        self.ttft_guard_s = guard_s
+        self.ttft_guard_target_s = guard_target_ms / 1e3
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -539,9 +577,91 @@ class NeuronScheduler(Scheduler):
             )
         elif self._control_file:
             logger.info("Decode steps between prefill chunks: off.")
+        if self.prefix_refresh_s:
+            logger.info(
+                "Waiting requests' cached prefixes moved to the MRU end of the "
+                "free queue every %g s (prefix_refresh_s).",
+                self.prefix_refresh_s,
+            )
+        if self.ttft_guard_s:
+            logger.info(
+                "TTFT guard: while a request has waited %g s or more, decode turns "
+                "use %s (ttft_guard_s, ttft_guard_target_ms).",
+                self.ttft_guard_s,
+                f"{self.ttft_guard_target_s * 1e3:g} ms per token"
+                if self.ttft_guard_target_s
+                else "decode_steps_per_prefill",
+            )
 
     def _measures_step_times(self) -> bool:
-        return bool(self.decode_target_s or self._control_file)
+        return bool(
+            self.decode_target_s or self.ttft_guard_target_s or self._control_file
+        )
+
+    def _update_ttft_guard(self) -> None:
+        """ttft_guard_s: track when each waiting request was first seen and
+        switch the guard on while the oldest has waited ttft_guard_s or more."""
+        if not self.ttft_guard_s:
+            self._waiting_seen = {}
+            self._ttft_guard_on = False
+            return
+        now = self._clock()
+        seen = self._waiting_seen
+        self._waiting_seen = {
+            req.request_id: seen.get(req.request_id, now)
+            for req in self.waiting
+            if req.num_computed_tokens == 0
+        }
+        oldest = min(self._waiting_seen.values(), default=now)
+        on = now - oldest >= self.ttft_guard_s
+        if on != self._ttft_guard_on:
+            self._ttft_guard_on = on
+            logger.info(
+                "TTFT guard %s: oldest waiting request %.0f s, %d waiting.",
+                "on" if on else "off",
+                now - oldest,
+                len(self._waiting_seen),
+            )
+
+    def _refresh_waiting_prefixes(self) -> None:
+        """prefix_refresh_s: move the free cached blocks of every waiting
+        request's prompt prefix to the MRU end of the free queue, the request at
+        the head of the queue last (it is evicted last). Within a request the
+        first block goes last, as vLLM frees a request's blocks."""
+        if not self.prefix_refresh_s or not self.waiting:
+            return
+        now = self._clock()
+        if (
+            self._prefix_refreshed_at is not None
+            and now - self._prefix_refreshed_at < self.prefix_refresh_s
+        ):
+            return
+        self._prefix_refreshed_at = now
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return
+        pool = manager.block_pool
+        queue = pool.free_block_queue
+        moved: list = []
+        for req in reversed(list(self.waiting)):
+            if req.num_computed_tokens or not req.block_hashes:
+                continue
+            hit = manager.coordinator.find_longest_cache_hit(
+                req.block_hashes, req.num_tokens - 1
+            )
+            blocks_per_group = hit[0]
+            for group in blocks_per_group:
+                for block in reversed(group):
+                    if (
+                        block.ref_cnt == 0
+                        and not block.is_null
+                        and getattr(block, "pool", None) in (None, pool)
+                    ):
+                        queue.remove(block)
+                        moved.append(block)
+        if moved:
+            queue.append_n(moved)
+            self.prefix_refresh_blocks_moved += len(moved)
 
     def _reload_control_file(self) -> None:
         """Re-read the control file at most once a second, when its mtime has
@@ -602,11 +722,15 @@ class NeuronScheduler(Scheduler):
             self._logged_decode_steps = None
         logger.info(
             "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
-            "decode_steps_per_prefill=%d decode_target_ms=%g",
+            "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
+            "ttft_guard_s=%g ttft_guard_target_ms=%g",
             self._control_file,
             new[0],
             new[1],
             new[2] * 1e3,
+            self.prefix_refresh_s,
+            self.ttft_guard_s,
+            self.ttft_guard_target_s * 1e3,
         )
         self._log_scheduler_options()
 
@@ -666,11 +790,14 @@ class NeuronScheduler(Scheduler):
         steps = self.decode_steps_per_prefill
         pre = self._step_time_ema.get("prefill")
         dec = self._step_time_ema.get("decode")
-        if self.decode_target_s and pre is not None and dec is not None:
+        target = (
+            self.ttft_guard_target_s if self._ttft_guard_on else self.decode_target_s
+        )
+        if target and pre is not None and dec is not None:
             need = (
                 self.prefill_chunks_per_decode_step
                 * pre
-                / max(0.25 * dec, self.decode_target_s - dec)
+                / max(0.25 * dec, target - dec)
             )
             steps = max(steps, min(self.max_decode_steps_per_prefill, math.ceil(need)))
             if steps != self._logged_decode_steps:
@@ -2249,6 +2376,8 @@ class NeuronScheduler(Scheduler):
             SchedulerOutput with padded token counts for prefill requests.
         """
         self._reload_control_file()
+        self._update_ttft_guard()
+        self._refresh_waiting_prefixes()
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
