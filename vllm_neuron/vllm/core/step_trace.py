@@ -3,7 +3,10 @@
 
 Off unless the variable names a file. ``NeuronScheduler`` reads the variable once, when it
 is built, and keeps ``None`` when it is unset, so an untraced run does one attribute test
-per step and nothing else.
+per step and nothing else. The ``step_trace`` key of the scheduler control file switches it
+on (a path) or off (``off``) while the server runs: each switch-on opens the file for
+append and counts ``step`` from 0 again. A step scheduled before the switch-on, and the
+step whose schedule() call applied it, have no record.
 
 One record per step that scheduled tokens, written when the step's output has been
 processed. Fields (``*_ms`` are milliseconds on ``time.perf_counter``):
@@ -82,6 +85,16 @@ class StepTrace:
     def _fail(self, what: str) -> None:
         self._dead = True
         logger.exception("step trace %s failed; the trace is off for this run.", what)
+        try:
+            self._file.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Switch the trace off (control file ``step_trace=off``): later calls do
+        nothing, steps still in flight are dropped, the file is closed."""
+        self._dead = True
+        self._pending.clear()
         try:
             self._file.close()
         except Exception:
