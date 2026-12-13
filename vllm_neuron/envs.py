@@ -55,12 +55,15 @@ if TYPE_CHECKING:
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
     # Path of a jsonl file for the prefix-cache eviction and request admission log
-    # (rank 0 only; unset: off). See vllm_neuron/vllm/core/eviction_log.py.
+    # (rank 0 only; unset: off). The control file's eviction_log key switches it on
+    # and off while the server runs; this is its start-up value. See
+    # vllm_neuron/vllm/core/eviction_log.py.
     VLLM_NEURON_EVICTION_LOG: Optional[str] = None
     # File the scheduler appends one jsonl record per engine step to (sched_ms, step
     # time, engine gap, kind, rows, tokens; engine-core process only, workers are not
     # timed). Unset: no trace, no file. See
-    # vllm_neuron/vllm/core/step_trace.py.
+    # vllm_neuron/vllm/core/step_trace.py. The control file's step_trace key switches
+    # it on and off while the server runs; this is its start-up value.
     VLLM_NEURON_STEP_TRACE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8

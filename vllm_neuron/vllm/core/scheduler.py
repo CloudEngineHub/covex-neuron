@@ -527,17 +527,30 @@ class NeuronScheduler(Scheduler):
         # Step times are then measured from the start, so that a target set
         # later has measurements at once.
         self._control_file = envs.VLLM_NEURON_SCHEDULER_CONTROL_FILE or None
-        # Optional eviction / admission log (VLLM_NEURON_EVICTION_LOG, rank 0).
+        # Optional eviction / admission log (VLLM_NEURON_EVICTION_LOG, rank 0) and
+        # per-step trace (VLLM_NEURON_STEP_TRACE). The two variables are read here and
+        # never again; they are the start-up values of the control file's
+        # eviction_log and step_trace keys, which switch each log on or off while
+        # the server runs. _diag_requested: the path last asked for (the variable at
+        # first), so that a re-read of the control file acts only on a change.
+        self._startup_diag = {
+            "eviction_log": envs.VLLM_NEURON_EVICTION_LOG or "",
+            "step_trace": envs.VLLM_NEURON_STEP_TRACE or "",
+        }
+        self._diag_requested = dict(self._startup_diag)
+        self._eviction_rank = getattr(
+            vllm_config.parallel_config, "data_parallel_rank", 0
+        )
+        self._eviction_block_size = block_size
         self._eviction_log = EvictionLog.from_env(
             envs.VLLM_NEURON_EVICTION_LOG,
-            getattr(vllm_config.parallel_config, "data_parallel_rank", 0),
+            self._eviction_rank,
             lambda: self._clock(),
             block_size,
         )
         self._attach_eviction_log()
-        # Optional per-step jsonl trace (VLLM_NEURON_STEP_TRACE). None when off: the
-        # variable is read here and never again.
-        self._step_trace = self._open_step_trace()
+        # None when off: schedule() and update_from_output() then do one attribute test.
+        self._step_trace = self._open_step_trace(self._startup_diag["step_trace"])
         self._control_checked_at: float | None = None
         self._control_mtime: int | None = None
         self._log_scheduler_options()
@@ -887,7 +900,11 @@ class NeuronScheduler(Scheduler):
         """Re-read the control file at most once a second, when its mtime has
         changed. Lines are key=value for the scheduler options; a key
         not in the file takes its start-up value, so an empty file restores
-        them. A missing file or a bad value keeps the current options."""
+        them. A missing file or a bad value keeps the current options.
+        eviction_log and step_trace take a file path (switch that log on, appending)
+        or off (switch it off); their start-up value is the environment variable. They
+        are applied after the numeric options, each on its own: a path that cannot be
+        opened is logged and leaves that log off, the options still apply."""
         if not self._control_file:
             return
         now = self._clock()
@@ -907,6 +924,7 @@ class NeuronScheduler(Scheduler):
             return
         self._control_mtime = mtime
         options = dict(self._startup_scheduler_options)
+        diag = dict(self._startup_diag)
         old = (
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
@@ -921,6 +939,9 @@ class NeuronScheduler(Scheduler):
                     raise ValueError(f"not key=value: {line!r}")
                 key, value = (part.strip() for part in line.split("=", 1))
                 key = key.lower().removeprefix("vllm_neuron_")
+                if key in diag:
+                    diag[key] = value
+                    continue
                 if key not in options:
                     raise ValueError(f"unknown option {key!r}")
                 options[key] = value
@@ -930,6 +951,7 @@ class NeuronScheduler(Scheduler):
                 "Scheduler control file %s ignored: %s", self._control_file, e
             )
             return
+        self._apply_diag_options(diag)
         new = (
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
@@ -944,7 +966,7 @@ class NeuronScheduler(Scheduler):
             "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
             "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
-            "waiting_order_age_s=%g waiting_order_boost=%g",
+            "waiting_order_age_s=%g waiting_order_boost=%g %s",
             self._control_file,
             new[0],
             new[1],
@@ -955,6 +977,7 @@ class NeuronScheduler(Scheduler):
             self.waiting_order,
             self.waiting_order_age_s,
             self.waiting_order_boost,
+            self._diag_state(),
         )
         self._log_scheduler_options()
 
@@ -1035,19 +1058,89 @@ class NeuronScheduler(Scheduler):
                 )
         return steps
 
-    def _open_step_trace(self) -> "StepTrace | None":
-        path = envs.VLLM_NEURON_STEP_TRACE
+    def _open_step_trace(self, path: str) -> "StepTrace | None":
         if not path:
             return None
         try:
             trace = StepTrace(path)
         except OSError:
-            logger.exception(
-                "VLLM_NEURON_STEP_TRACE=%s cannot be opened; no trace.", path
-            )
+            logger.exception("Step trace file %s cannot be opened; no trace.", path)
             return None
         logger.info("Step trace on: %s", path)
         return trace
+
+    def _set_step_trace(self, path: str) -> None:
+        """Control file step_trace: close the trace that is on, then open path for
+        append (empty: leave it off). A path that cannot be opened leaves it off."""
+        old, self._step_trace = self._step_trace, None
+        if old is not None:
+            old.close()
+            logger.info("Step trace off: %s", old.path)
+        self._step_trace = self._open_step_trace(path)
+
+    def _set_eviction_log(self, path: str) -> None:
+        """Control file eviction_log: switch off the log that is on (hooks taken off the
+        block pool, file closed), then open path for append and hook the pool (empty
+        path: leave it off). Rank != 0, or a path that cannot be opened, leaves it off."""
+        old, self._eviction_log = self._eviction_log, None
+        if old is not None:
+            old.close()
+            logger.info("Eviction log off: %s", old.path)
+        self._optional_failed.discard("eviction_log")
+        if not path:
+            return
+        log = EvictionLog.from_env(
+            path, self._eviction_rank, lambda: self._clock(), self._eviction_block_size
+        )
+        if log is None:
+            logger.warning(
+                "Eviction log %s not opened: only data-parallel rank 0 writes it "
+                "(this is rank %s).",
+                path,
+                self._eviction_rank,
+            )
+            return
+        try:
+            log.open()
+        except OSError:
+            logger.exception("Eviction log file %s cannot be opened; no log.", path)
+            return
+        log.note_start(self)
+        self._eviction_log = log
+        self._attach_eviction_log()
+        logger.info("Eviction log on: %s", path)
+
+    def _apply_diag_options(self, wanted: dict) -> None:
+        """Switch the eviction log and the step trace to the paths the control file
+        asks for ("off" or empty: off). A path already asked for is left alone, and a
+        failure in one does not stop the other."""
+        for key, setter in (
+            ("eviction_log", self._set_eviction_log),
+            ("step_trace", self._set_step_trace),
+        ):
+            path = wanted[key]
+            if path.lower() == "off":
+                path = ""
+            if path == self._diag_requested[key]:
+                continue
+            self._diag_requested[key] = path
+            try:
+                setter(path)
+            except Exception:
+                logger.exception("Control file %s=%s failed; it stays off.", key, path)
+
+    def _diag_state(self) -> str:
+        """The two logs' state for the control-file read line: path or off."""
+        log = self._eviction_log
+        evict = (
+            log.path
+            if log is not None
+            and not log.failed
+            and "eviction_log" not in self._optional_failed
+            else "off"
+        )
+        trace = self._step_trace
+        return f"eviction_log={evict} step_trace={trace.path if trace is not None else 'off'}"
 
     def update_from_output(self, scheduler_output, model_runner_output):
         trace = self._step_trace
