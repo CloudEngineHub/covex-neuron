@@ -963,12 +963,13 @@ class NeuronScheduler(Scheduler):
             self._interleave_decode_steps = 0
             self._logged_decode_steps = None
         logger.info(
-            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
+            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d %s "
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
             "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
-            "waiting_order_age_s=%g waiting_order_boost=%g %s",
+            "waiting_order_age_s=%g waiting_order_boost=%g",
             self._control_file,
             new[0],
+            self._diag_state(),
             new[1],
             new[2] * 1e3,
             self.prefix_refresh_s,
@@ -977,7 +978,6 @@ class NeuronScheduler(Scheduler):
             self.waiting_order,
             self.waiting_order_age_s,
             self.waiting_order_boost,
-            self._diag_state(),
         )
         self._log_scheduler_options()
 
@@ -1130,7 +1130,9 @@ class NeuronScheduler(Scheduler):
                 logger.exception("Control file %s=%s failed; it stays off.", key, path)
 
     def _diag_state(self) -> str:
-        """The two logs' state for the control-file read line: path or off."""
+        """The two logs' state for the control-file read line: path or off. The read line
+        puts them right after the first key, so a ``cut -c1-400`` of the line (the kit's
+        ctl_line) keeps both paths; the later keys keep their order."""
         log = self._eviction_log
         evict = (
             log.path

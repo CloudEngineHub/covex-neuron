@@ -364,3 +364,23 @@ def test_report_leaves_out_gaps_that_began_with_no_work():
     assert included["all"]["gap_ms"]["n"] == 3
     assert included["all"]["gap_idle_excluded"] == 0
     assert included["prefill"]["gap_ms"]["p50"] == 30000.0
+
+
+def test_close_closes_the_file_and_drops_in_flight_steps(tmp_path):
+    trace = StepTrace(str(tmp_path / "t.jsonl"))
+    out = SimpleNamespace(total_num_scheduled_tokens=1, num_scheduled_tokens={"a": 1})
+    trace.begin_schedule()
+    trace.end_schedule(out, "decode", 0, 1)
+    assert trace._pending
+    trace.close()
+    assert trace._file.closed
+    assert trace._dead
+    assert not trace._pending
+    # Later calls do nothing and raise nothing, also when called twice.
+    trace.begin_schedule()
+    trace.end_schedule(out, "decode", 0, 1)
+    assert trace.begin_update(out) is None
+    trace.end_update(out, 0.0)
+    trace.close()
+    assert not trace._pending
+    assert (tmp_path / "t.jsonl").read_text() == ""

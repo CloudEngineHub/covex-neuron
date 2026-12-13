@@ -427,3 +427,22 @@ def test_off_stops_a_log_that_something_else_wrapped_over(
     finish(s, make_request("C", tokens(3, 300), 1))
     assert ev.stat().st_size == size  # the inner one passes through, records nothing
     assert json.loads(ev.read_text().splitlines()[-1])["type"] == "stop"
+
+
+def test_read_line_keeps_both_log_paths_within_the_ctl_line_cut(
+    model_dir, tmp_path, monkeypatch, caplog
+):
+    """The kit cuts the read line with cut -c1-400; the two log words sit right after
+    the first key, so both paths survive the cut."""
+    s, ctl = make_ctl(model_dir, tmp_path, monkeypatch)
+    long_dir = tmp_path / ("d" * 20) / ("e" * 20)
+    long_dir.mkdir(parents=True)
+    ev, st = long_dir / "evict.jsonl", long_dir / "step.jsonl"
+    write_ctl(ctl, eviction_log=ev, step_trace=st)
+    with caplog.at_level("INFO", logger=SCHED_LOGGER):
+        step(s)
+    line = next(r.getMessage() for r in caplog.records if " read: " in r.getMessage())
+    tail = line[line.index("read:") :]
+    assert tail.startswith("read: prefill_chunks_per_decode_step=")
+    assert f"eviction_log={ev} step_trace={st}" in tail[:400]
+    assert "waiting_order_age_s=" in tail and "waiting_order_boost=" in tail
