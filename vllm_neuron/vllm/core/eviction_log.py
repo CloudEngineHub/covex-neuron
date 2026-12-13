@@ -2,18 +2,31 @@
 """Opt-in jsonl log of prefix-cache evictions and request admissions.
 
 Set ``VLLM_NEURON_EVICTION_LOG`` to a file path to switch it on (unset: off, nothing is
-wrapped and no file is created). Only the engine of data-parallel rank 0 writes. Three
-kinds of lines, one json object each:
+wrapped and no file is created). It can also be switched on and off while the server runs,
+with the ``eviction_log`` key of the scheduler control file (a path, or ``off``); see
+``NeuronScheduler._reload_control_file``. Only the engine of data-parallel rank 0 writes.
+Four kinds of lines, one json object each:
 
-``header``: written once. ``block_size`` (tokens per block), ``num_blocks`` (blocks of
-the pool).
+``header``: written once per run of the log (so once per switch-on; a file that several
+switch-ons append to holds several headers, each followed by its own lines, with ``step``
+counting from 1 again). ``block_size`` (tokens per block), ``num_blocks`` (blocks of the
+pool). A log switched on while the server was running (control file) adds ``mid_run``
+(true), ``t`` (scheduler clock at the switch-on), ``running_at_start`` and
+``waiting_at_start`` (request counts then). Such a log did not see anything before ``t``:
+blocks released earlier count in ``age_unknown`` when evicted (their idle age is not
+known, they are still real evictions), and a request that was already waiting at ``t``
+gets ``"pre_start": true`` on its ``admit`` line (its ``waited_s`` is right, it began
+before the log). A request already running at ``t`` has no ``admit`` line.
+
+``stop``: written when the log is switched off while running. ``t``, ``steps`` (steps seen).
 
 ``evict``: one line per scheduler step in which a cached block was evicted, that is,
 reused for new tokens while its hash was still valid (the cached prefix is lost).
 ``blocks`` is the count, ``tokens`` is ``blocks * block_size``. ``age_s`` is the
 idle age of those blocks (min / p50 / mean / max): the seconds from the moment the
 last request released the block, which put it in the free queue, until its eviction.
-``age_unknown`` counts blocks whose release the log did not see (zero in a normal run).
+``age_unknown`` counts blocks whose release the log did not see (zero in a run that was
+on from the start; a log switched on mid-run counts the blocks that were already free).
 ``free_blocks`` is the pool's free count after the step.
 
 ``admit``: one line per request that gets its first tokens scheduled. ``waited_s``
@@ -67,6 +80,12 @@ class EvictionLog:
         self._aged: dict[str, bool] = {}
         self._header_written = False
         self.failed = False
+        self._closed = False
+        # Set by note_start for a log switched on while the server was running.
+        self._start: dict | None = None
+        self._pre_start: frozenset = frozenset()
+        # (pool, wrapped functions, original functions) of attach().
+        self._wrapped: tuple | None = None
 
     @classmethod
     def from_env(
@@ -76,6 +95,66 @@ class EvictionLog:
         if not path or rank != 0:
             return None
         return cls(path, clock, block_size)
+
+    # ------------------------------------------------------------ switch on / off
+
+    def note_start(self, scheduler) -> None:
+        """Mark this log as switched on while the server was running: the header
+        says so, and the requests waiting now are flagged on their admit line."""
+        self._start = {
+            "mid_run": True,
+            "t": round(self._clock(), 3),
+            "running_at_start": len(scheduler.running),
+            "waiting_at_start": len(scheduler.waiting),
+        }
+        self._pre_start = frozenset(r.request_id for r in scheduler.waiting)
+
+    def open(self) -> None:
+        """Create the directory and open the file now (it is otherwise opened by the
+        first write). Raises OSError."""
+        if self._file is None:
+            parent = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(parent, exist_ok=True)
+            self._file = open(self.path, "a", encoding="utf-8")
+
+    def close(self) -> None:
+        """Switch the log off: take the wrappers off the pool (or, when something else
+        wrapped the pool on top of them, leave them as pass-throughs), write the stop
+        line and close the file. Safe to call twice."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._wrapped is not None:
+                pool, mine, original = self._wrapped
+                for name, wrapper, orig in zip(
+                    ("get_new_blocks", "free_blocks", "_maybe_evict_cached_block"),
+                    mine,
+                    original,
+                ):
+                    if getattr(pool, name, None) is wrapper:
+                        setattr(pool, name, orig)
+                self._wrapped = None
+            if self._file is not None and self._header_written and not self.failed:
+                self._write(
+                    [
+                        {
+                            "type": "stop",
+                            "t": round(self._clock(), 3),
+                            "steps": self._step,
+                        }
+                    ]
+                )
+        except Exception:
+            logger.exception("Eviction log: closing failed.")
+        finally:
+            try:
+                if self._file is not None:
+                    self._file.close()
+            except Exception:
+                pass
+            self._file = None
+            self._release_time.clear()
 
     # ------------------------------------------------------------------ pool
 
@@ -89,6 +168,8 @@ class EvictionLog:
         evict = pool._maybe_evict_cached_block
 
         def logged_get_new_blocks(*args, **kwargs):
+            if self._closed:
+                return get_new_blocks(*args, **kwargs)
             self._allocating = True
             try:
                 return get_new_blocks(*args, **kwargs)
@@ -97,12 +178,13 @@ class EvictionLog:
 
         def logged_free_blocks(ordered_blocks):
             blocks = list(ordered_blocks)
-            self._note_release(blocks)
+            if not self._closed:
+                self._note_release(blocks)
             return free_blocks(blocks)
 
         def logged_evict(block):
             evicted = evict(block)
-            if evicted and self._allocating:
+            if evicted and self._allocating and not self._closed:
                 self._note_eviction(block.block_id)
             return evicted
 
@@ -112,6 +194,11 @@ class EvictionLog:
         pool.free_blocks = logged_free_blocks
         pool._maybe_evict_cached_block = logged_evict
         self._num_blocks = getattr(pool, "num_gpu_blocks", None)
+        self._wrapped = (
+            pool,
+            (logged_get_new_blocks, logged_free_blocks, logged_evict),
+            (get_new_blocks, free_blocks, evict),
+        )
 
     def _note_release(self, blocks) -> None:
         if self.failed:
@@ -154,6 +241,7 @@ class EvictionLog:
                     "type": "header",
                     "block_size": self.block_size,
                     "num_blocks": getattr(self, "_num_blocks", None),
+                    **(self._start or {}),
                 }
             )
             self._header_written = True
@@ -192,6 +280,7 @@ class EvictionLog:
                 continue
             hit = int(new.num_computed_tokens)
             prompt = int(request.num_prompt_tokens)
+            pre_start = {"pre_start": True} if rid in self._pre_start else {}
             lines.append(
                 {
                     "type": "admit",
@@ -207,6 +296,7 @@ class EvictionLog:
                     "prompt_tokens": prompt,
                     "hit_tokens": hit,
                     "uncached_tokens": prompt - hit,
+                    **pre_start,
                 }
             )
             self._aged.pop(rid, None)
@@ -214,10 +304,7 @@ class EvictionLog:
             self._write(lines)
 
     def _write(self, lines: list[dict]) -> None:
-        if self._file is None:
-            parent = os.path.dirname(os.path.abspath(self.path))
-            os.makedirs(parent, exist_ok=True)
-            self._file = open(self.path, "a", encoding="utf-8")
+        self.open()
         for line in lines:
             self._file.write(json.dumps(line, separators=(",", ":")) + "\n")
         self._file.flush()
