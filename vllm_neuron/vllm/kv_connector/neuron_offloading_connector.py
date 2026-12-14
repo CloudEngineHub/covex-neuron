@@ -709,7 +709,14 @@ def _device_synchronize() -> None:
     visibility guarantee is not documented. Only called once the loads'
     ``_await_kv_writers`` has returned, so no execution is in flight and this
     cannot become a second waiter on one.
+
+    In CPU mode (``VLLM_NEURON_CPU_MODE=1``) there is no device queue and no
+    ``libnrt``, and the call would fail on its import, so it is skipped.
     """
+    from vllm_neuron import envs
+
+    if envs.VLLM_NEURON_CPU_MODE:
+        return
     if _NEURON_SYNCHRONIZE is not None:
         _NEURON_SYNCHRONIZE()
 

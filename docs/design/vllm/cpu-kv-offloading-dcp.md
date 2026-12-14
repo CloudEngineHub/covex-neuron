@@ -531,6 +531,29 @@ Date: 2026-12-12. Branch `feat/host-kv-offload-dcp`, based on
   and the test's sliding spec lacked `dcp_sharded=False`, which vLLM 0.32 defaults
   to True. The stand-in and the spec now match the runner, and the file passes.
 
+### Tiny end-to-end on the CPU (2026-12-13)
+
+`contrib/models/ergo/test/unit/test_tiny_e2e_offload.py` (opt in with
+`ERGO_E2E_OFFLOAD=1`, needs the tiny-model helper files next to it) runs the real
+vLLM engine with the random-weight tiny Ergo (TP 2, DCP 2, block 32, so a global
+span of 64 tokens), a 40-block HBM pool, the connector in sync mode with
+`verify` and `verify_host_hash`, and `cp_kv_cache_interleave_size` equal to the
+block size. It sends a 484-token prompt, sends it again (HBM hit, 448 cached),
+sends six other prompts, and sends it a fourth time.
+
+- A control engine without the connector and with the same pool shows that the
+  fillers evict the prefix: the fourth send has 0 cached tokens.
+- With the connector the fourth send has 448 cached tokens (a host hit, a multiple
+  of 64), the same tokens and bitwise the same logits as the HBM-hit send, and
+  logits equal to the cold run to the printed precision. The engine's offload
+  metrics record 524288 load bytes and 3670016 store bytes, summed over the ranks.
+- The only CPU-mode change was `_device_synchronize`, which called
+  `libtorch_neuronx_lite._neuron_synchronize` and failed on the missing `libnrt`.
+  It is skipped when `VLLM_NEURON_CPU_MODE=1`. The copies are plain torch
+  `copy_` calls and run on CPU tensors.
+- What this does not show: the device copy path (DMA, drain ordering), the FP8
+  carrier, async mode.
+
 ### Not tested
 
 - The device copy path: DMA ordering, the drain before a copy, copy rates.
