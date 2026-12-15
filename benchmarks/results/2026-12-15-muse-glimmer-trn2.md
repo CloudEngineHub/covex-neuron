@@ -166,7 +166,26 @@ raises queueing latency but not tokens/s.
 - Vs logprobs-ON `n=8` (27.33 tok/s): host sampling + logprobs adds only ~4.5% overhead;
   the ~27–28 tok/s decode ceiling is model/graph bound, not CPU logprobs.
 
-_Longer-cap check and TP=8 parity/benchmarks next._
+### TP=4 G=8, mode=n, concurrency=1, max_tokens=256, 1 prompt, logprobs=true (longer-cap check)
+
+- Requests: 1/1 OK, choices 8, completion tokens 2048 (=8×256), prompt tokens 84
+- Makespan: 73.50 s → **27.86 completion tok/s**
+- Tokens/$ (derived): **7,179 completion** / **7,474 total**
+- Truncation: 8/8 hit max_tokens=256 (content ~755 chars mean, reasoning ~537 chars mean)
+- Logprobs: 1/1 request OK
+- Confirms ~27–28 tok/s holds at longer sequence length; content channel is generated
+  (not just reasoning), but this model with `reasoning_strength: low` still runs past 256 tokens.
+
+### TP=4 fixed-request parity artifact (for TP8 comparison)
+
+Saved `parity_tp4.json`:
+- chat greedy short: `content="The capital of France is **Paris**."`, 36 tokens, finish stop
+- chat seeded T=1 seed=42: same content, 36 tokens, finish stop
+- `/v1/completions` seeded T=1 seed=1234, `logprobs=0`: 32 tokens, 32 token logprobs
+- chat greedy telecom prompt: 128 tokens, finish length, content starts "Dropped calls on entry..."
+
+_TP=8 parity/benchmarks pending (TP=8 compile started; snapshot `snap-0fbcb557e9d5576cf`
+requested for the TP4 G8 state)._
 
 ## 5. Reproduction scripts
 
