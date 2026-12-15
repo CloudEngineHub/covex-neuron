@@ -5,7 +5,8 @@
 **Environment:** `trn2.48xlarge` Spot (`i-0878e4e15a9990741`, us-west-2b), `NEURON_LOGICAL_NC_CONFIG=2`,
 Neuron SDK 2.33.1, vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, torch 2.13.0, transformers 5.17.0,
 Neuron DLC Python 3.14 venv, model weights at `/opt/models/Muse-Glimmer-30B`.
-**Spot backups:** EBS snapshots `snap-0b896d154e5787b1c` (first Spot), `snap-0bcf856154a470382` (current Spot root).
+**Spot backups:** EBS snapshots `snap-0b896d154e5787b1c` (first Spot), `snap-0bcf856154a470382` (second Spot host-sampling state), `snap-0fbcb557e9d5576cf` (TP4 G8 state), `snap-036c10a7905949e4a` (final TP8 state; created before terminate).
+**Instance status:** `i-0878e4e15a9990741` terminated on 2026-12-15 after saving all reports/artifacts, to stop Spot spend (no trn2 instances remain running in us-west-2). All artifacts are in this folder and pushed on PR #33 branch `docs/shivam-muse-glimmer-trn2-findings`.
 
 ## 1. Fixes found and pushed
 
@@ -184,8 +185,31 @@ Saved `parity_tp4.json`:
 - `/v1/completions` seeded T=1 seed=1234, `logprobs=0`: 32 tokens, 32 token logprobs
 - chat greedy telecom prompt: 128 tokens, finish length, content starts "Dropped calls on entry..."
 
-_TP=8 parity/benchmarks pending (TP=8 compile started; snapshot `snap-0fbcb557e9d5576cf`
-requested for the TP4 G8 state)._
+### TP=8 bring-up and KV-head replication parity
+
+- TP=8 service (`muse-glimmer@8`, same flags, LNC=2, host sampling, buckets [1,8,16]) compiled
+  fresh TP=8 graphs (~22 min) and started successfully.
+- Fixed probes against saved `parity_tp4.json`:
+  - `chat_greedy_short` (capital of France, T=0): **token ids and text exact match** (36 tokens, stop)
+  - `chat_seeded_t1` (capital of France, T=1, seed=42): **token ids and text exact match** (36 tokens, stop)
+  - `/v1/completions` seeded T=1 seed=1234, logprobs=0: **32/32 token ids exact match**;
+    token logprobs max abs diff **0.039765** (bf16 TP reduction-order difference; same tokens)
+  - `chat_greedy_telecom` (T=0, max_tokens=128): diverged in greedy wording
+    (`TP4: "RF propagation problem"` vs `TP8: "handover problem"`; both 128 tokens, finish length).
+    This is a near-tie greedy flip consistent with the bf16 reduction-order logprob delta above;
+    full TP8 parity on the long greedy prompt is not exact — flag for follow-up validation.
+- TP=8 rollout throughput benchmark was **not run**; the instance was terminated to stop spend
+  after saving the TP8 parity data and final snapshot. Raw parity files: `parity_tp4.json`,
+  `parity_tp8.json`, `parity_tp4.out`, `parity_tp8.out`.
+
+### Final data-retention checklist
+
+- Local artifacts: `~/Desktop/muse-glimmer-trn2-artifacts/` (FINDINGS.md, all benchmark JSON/out,
+  validation logs, parity files, scripts, prompts, log listing).
+- GitHub: PR #33 branch `docs/shivam-muse-glimmer-trn2-findings` (report + bench scripts).
+- EBS snapshots: `snap-0b896d154e5787b1c`, `snap-0bcf856154a470382`,
+  `snap-0fbcb557e9d5576cf`, `snap-036c10a7905949e4a` (final TP8 state).
+- Running trn2 instances in us-west-2: none (terminated). Ergo instance in us-east-2 was untouched.
 
 ## 5. Reproduction scripts
 
