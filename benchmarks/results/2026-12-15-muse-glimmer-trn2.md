@@ -118,7 +118,18 @@ price from AWS Spot price history). Tokens/$ is derived: `tokens / (makespan_h *
   P90 0.601 s; ITL ~0.1035 s (≈9.66 tok/s single stream)
 - Raw artifacts: `bench_tp4_n_c1.out`, `bench_tp4_n_c1.json`
 
-_Other configurations (separate concurrency 8/16, n concurrency 2, TP=8 parity) are being
+### TP=4 G=8, mode=separate (OTel-style individual requests with seeds), concurrency=8, max_tokens=128, logprobs=true
+
+- Requests: 40/40 OK, completion tokens 5120 (=40×128), prompt tokens 3264
+- Makespan: 186.59 s → **27.44 completion tok/s**, 44.93 total tok/s
+- Tokens/$ (derived): **7,070 completion** / **11,576 total**
+- Per-request wall (s): median 39.56, P90 39.88, min 13.33 (early requests finish before queue clears)
+- Per-request tok/s: median 3.24, P90 4.86, max 9.60
+- Truncation: 40/40 hit max_tokens=128
+- Logprobs: 40/40 requests OK
+- Raw artifacts: `bench_tp4_sep_c8.out`, `bench_tp4_sep_c8.json`
+
+_Other configurations (separate concurrency 16, n concurrency 2, TP=8 parity) are being
 appended as they finish._
 
 ## 5. Reproduction scripts
