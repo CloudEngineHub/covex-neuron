@@ -1,0 +1,134 @@
+# Muse-Glimmer-30B on Trainium2 — bring-up, fixes, validation, and rollout benchmark
+
+**Date:** 2026-12-15
+**Model:** `meta-models/Muse-Glimmer-30B` (BF16, 52 layers, 32 Q heads / 2 KV heads, hidden 6656, vocab 202048)
+**Environment:** `trn2.48xlarge` Spot (`i-0878e4e15a9990741`, us-west-2b), `NEURON_LOGICAL_NC_CONFIG=2`,
+Neuron SDK 2.33.1, vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, torch 2.13.0, transformers 5.17.0,
+Neuron DLC Python 3.14 venv, model weights at `/opt/models/Muse-Glimmer-30B`.
+**Spot backups:** EBS snapshots `snap-0b896d154e5787b1c` (first Spot), `snap-0bcf856154a470382` (current Spot root).
+
+## 1. Fixes found and pushed
+
+### 1.1 Vision-encoder GELU is not Dynamo-traceable (`covex-neuron` PR #31)
+
+- Branch: `fix/shivam-muse-glimmer-gelu`, commit `57426a0`
+- Failure during TP=4 fullgraph compile:
+  `torch._dynamo.exc.Unsupported: Attempted to call function marked as skipped ... torch._C._nn.gelu`
+  from `MuseGlimmerVisionMLP.forward` / `MuseGlimmerVisionAdapter.forward`.
+- Cause: `libtorch_neuronx_lite` replaces `torch.nn.functional.gelu` with a Python wrapper
+  around `torch._C._nn.gelu`, which the fullgraph vision compile cannot trace. Same workaround
+  already exists in `qwen3_vl/vision_encoder_bf16.py` and `contrib/models/d1_3b/src/vision.py`.
+- Fix: `_gelu_erf` (`0.5 * x * (1 + erf(x * 0.7071067811865476))`, same exact erf math as
+  `F.gelu(approximate="none")`) decorated with `@allow_in_graph_cacheable`; patch
+  `MuseGlimmerVisionMLP.forward` and `MuseGlimmerVisionAdapter.forward` on the class before
+  building the vision tower.
+
+### 1.2 Host sampling / logprobs on Neuron (`covex-neuron` PR #32)
+
+- Branch: `fix/shivam-neuron-host-sampling-cpu`, commits `ce542f6`, `32d79c5`, `8d01b21`
+- Failure 1 (logprobs/device mismatch):
+  `RuntimeError: Expected all tensors to be on the same device, but found at least two devices, neuron:1 and cpu!`
+  in `Sampler.apply_temperature` (`logits.div_(temp.unsqueeze(dim=1))`).
+  Fix: copy `SamplingMetadata` tensor fields (`temperature`, `top_p`, `top_k`,
+  `prompt_token_ids`, penalties, `allowed_token_ids_mask`) to CPU before invoking the host
+  `Sampler` (host-sampling, ODS-logprobs, and non-ODS spec-decode branches).
+- Failure 2 (seeded requests):
+  `torch.Generator(device=self.device)` creates a Neuron generator for `SamplingType.RANDOM_SEED`
+  while host sampling runs on CPU. Fix: create the per-request generator on CPU when
+  `not self.on_device_sampling`.
+- Failure 3 (bucket-padded decode batch):
+  `RuntimeError: The size of tensor a (8) must match the size of tensor b (3) at non-singleton dimension 0`
+  in `apply_temperature`. Decode is padded to a `num_seqs_buckets` size, so the model returns
+  logits for padded rows while `sampling_metadata` has one row per real request. Fix: trim
+  `logits[:input_batch.num_reqs]` before the host sampler (and before the ODS-logprobs sampler).
+
+### 1.3 Launcher / platform notes (instance-level, not repo code)
+
+- `NEURON_LOGICAL_NC_CONFIG=2` is required; TP=2 (48 GiB/rank) OOMs on ~56 GB BF16 weights.
+- `NEURON_SKIP_EFA_AFFINITY=1` avoids `No EFA device found` on the Spot instance.
+- The systemd service PATH must include the Neuron venv `bin`; otherwise `neuronx-cc` is not
+  found and compilation fails with `posix_spawn failed: No such file or directory`.
+- `on_device_sampling_config` must be explicitly `null` to disable ODS (key absent defaults to
+  ODS enabled in vLLM Neuron 0.29.0.1.2.0), and `--no-async-scheduling` is required with host
+  sampling (async scheduling drops logprobs and requires ODS).
+- In vLLM 0.29 the reasoning channel is returned in `message.reasoning` (not
+  `reasoning_content`); `--reasoning-parser muse_glimmer` puts `to=self` in `reasoning` and
+  the final answer in `content`.
+
+## 2. Serving configuration (TP=4, Phase 2 buckets)
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=2
+export NEURON_SKIP_EFA_AFFINITY=1
+export PATH=/opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0/bin:$PATH
+vllm serve /opt/models/Muse-Glimmer-30B \
+  --served-model-name Muse-Glimmer-30B \
+  --tensor-parallel-size 4 \
+  --max-model-len 2048 \
+  --max-num-seqs 16 \
+  --max-num-batched-tokens 1024 \
+  --num-gpu-blocks-override 1024 \
+  --limit-mm-per-prompt '{"image": 1, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": -1}}' \
+  --no-enable-prefix-caching \
+  --no-async-scheduling \
+  --reasoning-parser muse_glimmer \
+  --default-chat-template-kwargs '{"reasoning_strength": "low"}' \
+  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [1024], "num_seqs_buckets": [1, 8, 16], "on_device_sampling_config": null}, "encoder_neuron_config": {"encoder_attention_block_size": 1024, "num_encoder_input_buckets": [1024, 1564, 1632, 2080], "encoder_cache_num_blocks": 16}}' \
+  --host 127.0.0.1 --port 8000
+```
+
+## 3. Validation results (TP=4, 2026-12-15 UTC)
+
+- Text chat works: `"What is the capital of France?"` → `content="The capital of France is **Paris**."`
+  (`reasoning` populated from `to=self`).
+- Host sampling with `temperature=1.0`, `logprobs=true`, `top_logprobs=5`: HTTP 200,
+  64/64 generated tokens have non-None logprobs, each with `token/logprob/bytes/top_logprobs`.
+- Diversity:
+  - `n=8` T=1.0 on short prompt → 8 choices, 8 distinct texts (unique reasoning+content 8 in final check;
+    6 unique in one earlier check due peaked logits; non-zero diversity).
+  - 20 repeated T=1.0 calls → 6 unique outputs.
+- OTel-style `/v1/completions` probe (`temperature=1.0`, `seed=42`, `logprobs=0`,
+  `return_token_ids=true`): 200, `token_logprobs` length == `token_ids` length (16/16),
+  `prompt_token_ids` present; same seed produced identical token ids.
+- OTel chat client (`otel_muse_rollout.py`, `/v1/chat/completions`, `return_token_ids=true`,
+  `logprobs=true`, `top_logprobs=5`):
+  - `mode=n` G=8 on "capital of France": 8/8 OK, 314 completion tokens in 12.25 s =
+    **25.64 tok/s**, 8/8 with `old_logprobs`, 6 unique completions (1/8 length-truncated at
+    max_tokens=64).
+  - `mode=separate` G=8 seed 0..7 concurrency 8: 8/8 OK, 324 tokens in 13.32 s =
+    **24.33 tok/s**, 8/8 with `old_logprobs`, 7 unique.
+- 20-call diversity check: 6 unique responses (max_tokens=16).
+
+## 4. Rollout benchmarks (TP=4, 2026-12-15)
+
+Prompts: 5 telecom prompts in `prompts_telecom.json`. Hourly rate used for derived
+tokens/$: **$13.9728/hr** (Spot `trn2.48xlarge`, us-west-2b, 2026-12-15 08:00 UTC
+price from AWS Spot price history). Tokens/$ is derived: `tokens / (makespan_h * rate)`.
+
+### TP=4 G=8, mode=n (one request per prompt, n=8), concurrency=1, max_tokens=128, logprobs=true
+
+- Requests: 5/5 OK, choices 40, completion tokens 5120 (=5×8×128), prompt tokens 408
+- Makespan: 187.32 s → **27.33 completion tok/s**, 29.51 total tok/s
+- Tokens/$ (derived): **7,042 completion** / **7,603 total**
+- Request wall (s): median 37.50, P90 37.56
+- Truncation: 40/40 hit max_tokens=128 (reasoning ~454 chars mean; content ~132 chars mean)
+- Logprobs: 5/5 requests OK
+- TTFT (3 streamed single-completion samples, max_tokens=64): median **0.580 s**,
+  P90 0.601 s; ITL ~0.1035 s (≈9.66 tok/s single stream)
+- Raw artifacts: `bench_tp4_n_c1.out`, `bench_tp4_n_c1.json`
+
+_Other configurations (separate concurrency 8/16, n concurrency 2, TP=8 parity) are being
+appended as they finish._
+
+## 5. Reproduction scripts
+
+Saved in this artifacts folder:
+- `muse_bench.py` — OpenAI chat rollout benchmark (n/separate modes, latency, tok/s, TTFT,
+  truncation/error, tokens/$)
+- `otel_muse_rollout.py` — OTel-shaped chat rollout client (`chat_rollout`, `rollout_stats`)
+- `probe_otel.py` — OTel `/v1/completions` seed/logprobs/token-id probe
+- `validate_muse.py` — Phase 1 smoke + logprobs + diversity + n=8 checks
+- `bench_rollout.py` — initial G-completion benchmark helper
+- `run_muse.sh` — launcher with current TP=4 serving config
+- `prompts_telecom.json` — 5 telecom prompts
