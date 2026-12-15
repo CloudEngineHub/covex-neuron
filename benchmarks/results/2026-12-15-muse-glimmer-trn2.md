@@ -156,7 +156,17 @@ raises queueing latency but not tokens/s.
 - Logprobs: 5/5 requests OK
 - Raw artifacts: `bench_tp4_n_c2.out`, `bench_tp4_n_c2.json`
 
-_Logprobs-off attribution and longer-cap check are running; TP=8 parity/benchmarks next._
+### TP=4 G=8, mode=n, concurrency=1, max_tokens=128, logprobs=OFF (attribution)
+
+- Requests: 5/5 OK, completion tokens 5120, prompt tokens 408
+- Makespan: 179.33 s → **28.55 completion tok/s**, 30.83 total tok/s
+- Tokens/$ (derived): **7,356 completion** / **7,942 total**
+- Request wall (s): median 35.91, P90 35.99
+- Truncation: 40/40 hit max_tokens=128
+- Vs logprobs-ON `n=8` (27.33 tok/s): host sampling + logprobs adds only ~4.5% overhead;
+  the ~27–28 tok/s decode ceiling is model/graph bound, not CPU logprobs.
+
+_Longer-cap check and TP=8 parity/benchmarks next._
 
 ## 5. Reproduction scripts
 
