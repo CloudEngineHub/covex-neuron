@@ -144,8 +144,19 @@ Note: aggregate decode throughput is ~27.3–27.5 completion tok/s at both concu
 concurrency 16 (and in n=8 mode), i.e. it saturates at a decode batch of 8; higher concurrency
 raises queueing latency but not tokens/s.
 
-_Other configurations (n concurrency 2, logprobs-off attribution, longer-cap check, TP=8 parity)
-are being appended as they finish._
+### TP=4 G=8, mode=n, concurrency=2 prompts in flight (16 sequences), max_tokens=128, logprobs=true
+
+- Requests: 5/5 OK, choices 40, completion tokens 5120, prompt tokens 408
+- Makespan: 186.15 s → **27.51 completion tok/s**, 29.70 total tok/s
+- Tokens/$ (derived): **7,087 completion** / **7,651 total**
+- Request wall (s): median 66.04, P90 80.31, min 39.78 (two 8-completion requests in flight;
+  first prompt finishes earlier as second prefills/waits)
+- Per-request tok/s: median 15.51, P90 25.74, min 12.75, max 25.74
+- Truncation: 40/40 hit max_tokens=128
+- Logprobs: 5/5 requests OK
+- Raw artifacts: `bench_tp4_n_c2.out`, `bench_tp4_n_c2.json`
+
+_Logprobs-off attribution and longer-cap check are running; TP=8 parity/benchmarks next._
 
 ## 5. Reproduction scripts
 
