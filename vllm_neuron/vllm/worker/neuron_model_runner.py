@@ -10397,8 +10397,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             if not self.on_device_sampling:
                 logger.info("Using vLLM Sampler")
+                # Decode batches are padded to a num_seqs bucket; the model
+                # returns logits for every padded row, while sampling_metadata
+                # has one row per real request. Trim padding before the host
+                # sampler (sampler output is trimmed again downstream).
+                sampler_logits = model_output_tensor
+                real_num_reqs = self.input_batch.num_reqs
+                if (
+                    isinstance(sampler_logits, torch.Tensor)
+                    and sampler_logits.ndim >= 1
+                    and sampler_logits.shape[0] > real_num_reqs
+                ):
+                    sampler_logits = sampler_logits[:real_num_reqs]
                 sampler_output = self.sampler(
-                    logits=model_output_tensor,
+                    logits=sampler_logits,
                     sampling_metadata=_sampling_metadata_to_cpu(sampling_metadata),
                 )
                 if jf_tokens_active:
@@ -10426,6 +10438,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     and (sampling_metadata.max_num_logprobs or 0) > 0
                 ):
                     logits_cpu = self._on_device_logits.to("cpu")
+                    real_num_reqs = self.input_batch.num_reqs
+                    if logits_cpu.ndim >= 1 and logits_cpu.shape[0] > real_num_reqs:
+                        logits_cpu = logits_cpu[:real_num_reqs]
                     logprobs_output = self.sampler(
                         logits=logits_cpu,
                         sampling_metadata=_sampling_metadata_to_cpu(sampling_metadata),
