@@ -2885,7 +2885,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 sampling_params
                 and sampling_params.sampling_type == SamplingType.RANDOM_SEED
             ):
-                generator = torch.Generator(device=self.device)
+                generator_device = (
+                    "cpu" if not self.on_device_sampling else self.device
+                )
+                generator = torch.Generator(device=generator_device)
                 generator.manual_seed(sampling_params.seed)
             else:
                 generator = None
