@@ -129,8 +129,23 @@ price from AWS Spot price history). Tokens/$ is derived: `tokens / (makespan_h *
 - Logprobs: 40/40 requests OK
 - Raw artifacts: `bench_tp4_sep_c8.out`, `bench_tp4_sep_c8.json`
 
-_Other configurations (separate concurrency 16, n concurrency 2, TP=8 parity) are being
-appended as they finish._
+### TP=4 G=8, mode=separate, concurrency=16, max_tokens=128, logprobs=true
+
+- Requests: 40/40 OK, completion tokens 5120, prompt tokens 3264
+- Makespan: 185.90 s → **27.54 completion tok/s**, 45.10 total tok/s
+- Tokens/$ (derived): **7,096 completion** / **11,620 total**
+- Per-request wall (s): median 65.95, P90 79.18, min 13.28 (queueing; throughput saturated vs concurrency 8)
+- Per-request tok/s: median 1.94, P90 4.83, max 9.64
+- Truncation: 40/40 hit max_tokens=128
+- Logprobs: 40/40 requests OK
+- Raw artifacts: `bench_tp4_sep_c16.out`, `bench_tp4_sep_c16.json`
+
+Note: aggregate decode throughput is ~27.3–27.5 completion tok/s at both concurrency 8 and
+concurrency 16 (and in n=8 mode), i.e. it saturates at a decode batch of 8; higher concurrency
+raises queueing latency but not tokens/s.
+
+_Other configurations (n concurrency 2, logprobs-off attribution, longer-cap check, TP=8 parity)
+are being appended as they finish._
 
 ## 5. Reproduction scripts
 
