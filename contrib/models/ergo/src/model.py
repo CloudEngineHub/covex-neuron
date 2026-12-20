@@ -34,6 +34,10 @@ import vllm_neuron.envs as envs
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
+from vllm_neuron.functional.attention.attention_decode import (
+    packed_fp8_viable_for_bucket,
+    scatter_packed_k,
+)
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -54,6 +58,169 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SHARD_LAYOUT = 1  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
+# Global-layer prefill with a packed FP8 KV cache. On trn2 the KV-parallel segmented
+# kernel's packed-FP8 read gave a degenerate first token for every prompt past the
+# first 256 tokens (2026-12-13), while the same kernel on a BF16 cache is correct.
+# With this switch on (default), prefill dequantizes the FP8 cache to a BF16
+# standard-layout copy and runs the BF16 kernel: the attention reads the same values
+# (FP8 -> BF16 is exact; the scale divides only when it is not 1). Off restores the
+# packed-FP8 kernel read. Read once: a compiled graph keeps the path of its trace.
+_FP8_PREFILL_BF16 = os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_BF16", "1") == "1"
+# Decode writes one token per request, so no two live rows share a packed K slot and
+# the two-parity write can be one gather and one scatter (byte-identical cache).
+_FP8_DECODE_ONE_PASS = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS", "1") == "1"
+# The decode kernel hands back the new K/V rows already scaled. Clamp them to the
+# largest finite FP8 value of the target before the cast, as the prefill write does:
+# on trn2 (max finite 240) an unclamped |x| > 240 casts to a byte that the kernels
+# read as inf/NaN, and that byte stays in the cache for every later read of the slot.
+_FP8_DECODE_CLAMP = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP", "1") == "1"
+
+
+def _write_packed_k(k_cache, k_rows, blocks, heads, positions):
+    """Write K rows into the packed FP8 cache [blocks, heads, block_size // 2, D, 2].
+
+    The packed layout stores positions 2j and 2j+1 of a block in lanes 0 and 1
+    of one slot. ``scatter_packed_k`` writes whole slots and keeps the stored
+    bytes of a lane whose row points at the null block (block 0). Ergo writes
+    K outside the kernels (under DCP only the owning rank writes a token), and
+    a prefill chunk can start at an odd position, so the two rows of a slot can
+    arrive in different steps. Two passes make every slot have at most one live
+    row per pass: even positions first, then odd ones. Shapes stay static.
+    """
+    zeros = torch.zeros_like(blocks)
+    base = positions - positions % 2
+    for parity in (0, 1):
+        live = (positions % 2 == parity) & (blocks > 0)
+        row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
+        blk = torch.where(live, blocks, zeros)
+        null_row = torch.zeros_like(k_rows)
+        lane0, lane1 = (row, null_row) if parity == 0 else (null_row, row)
+        b0, b1 = (blk, zeros) if parity == 0 else (zeros, blk)
+        scatter_packed_k(
+            k_cache,
+            torch.stack((lane0, lane1), dim=1).reshape(-1, k_rows.shape[-1]),
+            torch.stack((b0, b1), dim=1).reshape(-1),
+            torch.stack((heads, heads), dim=1).reshape(-1),
+            torch.stack((base, base + 1), dim=1).reshape(-1),
+        )
+
+
+def _write_packed_k_words(words, k_rows, blocks, heads, positions):
+    """``_write_packed_k`` on a BF16 carrier: ``words`` is [blocks, heads, block // 2, D] bf16.
+
+    One word is one packed slot: position 2j in the low byte, 2j+1 in the high byte.
+    Same two parity passes and the same keep-the-stored-lane rule as
+    ``scatter_packed_k``, but slots are read and written as words, and only
+    [pairs, D] tensors are ever bitcast, never the cache.
+    """
+    zeros = torch.zeros_like(blocks)
+    base = positions - positions % 2
+    d = k_rows.shape[-1]
+    for parity in (0, 1):
+        live = (positions % 2 == parity) & (blocks > 0)
+        row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
+        blk = torch.where(live, blocks, zeros)
+        null_row = torch.zeros_like(k_rows)
+        lane0, lane1 = (row, null_row) if parity == 0 else (null_row, row)
+        b0, b1 = (blk, zeros) if parity == 0 else (zeros, blk)
+        pairs = torch.stack((lane0, lane1), dim=1).transpose(1, 2).contiguous()  # [n, D, 2]
+        valid = torch.stack((b0, b1), dim=1) > 0  # [n, 2]
+        use0 = valid[:, 0]
+        pair_valid = valid.any(dim=1)
+        blk_p = torch.where(use0, b0, b1)
+        outer_p = torch.where(use0, base // 2, (base + 1) // 2)
+        # All-null pairs self-write block-0 scratch: the merge keeps the stored bytes.
+        blk_p = torch.where(pair_valid, blk_p, zeros)
+        outer_p = torch.where(pair_valid, outer_p, zeros)
+        index = (blk_p, heads, outer_p)
+        stored = words[index].unsqueeze(-1).view(k_rows.dtype)  # [n, D, 2]
+        merged = torch.where(valid.unsqueeze(1), pairs, stored).contiguous()
+        words.index_put_(index, merged.view(torch.bfloat16).reshape(-1, d))
+
+
+def _write_packed_k_bytes(k_bytes, k_rows, blocks, heads, positions):
+    """``_write_packed_k`` on a uint8 carrier: ``k_bytes`` is [blocks, heads, block // 2, D, 2] uint8.
+
+    ``k_rows`` are FP8 rows already bitcast to uint8 (same width). A slot is read as
+    [D, 2] bytes, the lane of the live row replaced, and written back; same two parity
+    passes and the same keep-the-stored-lane rule as ``scatter_packed_k``. Only [n, D, 2]
+    tensors are touched, never a cache-sized view.
+    """
+    zeros = torch.zeros_like(blocks)
+    base = positions - positions % 2
+    for parity in (0, 1):
+        live = (positions % 2 == parity) & (blocks > 0)
+        row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
+        blk = torch.where(live, blocks, zeros)
+        null_row = torch.zeros_like(k_rows)
+        lane0, lane1 = (row, null_row) if parity == 0 else (null_row, row)
+        b0, b1 = (blk, zeros) if parity == 0 else (zeros, blk)
+        pairs = torch.stack((lane0, lane1), dim=1).transpose(1, 2).contiguous()  # [n, D, 2]
+        valid = torch.stack((b0, b1), dim=1) > 0  # [n, 2]
+        use0 = valid[:, 0]
+        pair_valid = valid.any(dim=1)
+        blk_p = torch.where(use0, b0, b1)
+        outer_p = torch.where(use0, base // 2, (base + 1) // 2)
+        # All-null pairs self-write block-0 scratch: the merge keeps the stored bytes.
+        blk_p = torch.where(pair_valid, blk_p, zeros)
+        outer_p = torch.where(pair_valid, outer_p, zeros)
+        index = (blk_p, heads, outer_p)
+        merged = torch.where(valid.unsqueeze(1), pairs, k_bytes[index]).contiguous()
+        k_bytes.index_put_(index, merged)
+
+
+def _write_packed_k_bytes_one_pass(k_bytes, k_rows, blocks, heads, positions):
+    """``_write_packed_k_bytes`` with one gather and one scatter, for rows with distinct slots.
+
+    ``k_bytes`` is the packed K cache [blocks, heads, block // 2, D, 2] as uint8 (a uint8
+    carrier) or as FP8 (a plain FP8 cache); ``k_rows`` [n, D] has the same dtype.
+
+    The result is byte-identical to the two-pass write when no two live rows
+    (block > 0) share a slot (block, head, position // 2). A decode step writes one
+    token per request into that request's own block, so this holds there; a prefill
+    chunk writes positions 2j and 2j + 1 of one request together and must keep the
+    two-pass write. A live row replaces its own lane and keeps the stored byte of the
+    other lane; a row of block 0 (padding, or a DCP rank that does not own the
+    token) writes the stored bytes of block-0 scratch back, as the two-pass write does.
+    """
+    zeros = torch.zeros_like(blocks)
+    live = blocks > 0
+    odd = positions % 2 == 1
+    index = (torch.where(live, blocks, zeros), heads, torch.where(live, positions // 2, zeros))
+    take = torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1)  # [n, 1, 2]
+    pairs = k_rows.unsqueeze(-1).expand(-1, -1, 2)  # [n, D, 2]
+    k_bytes.index_put_(index, torch.where(take, pairs, k_bytes[index]).contiguous())
+
+
+def _widen_block_table_for_packed_fp8(block_table, block_size, q_heads, s_active):
+    """Pad a decode block table until the packed FP8 decode kernel can read it.
+
+    The kernel resizes block_len so that blocks_per_batch fits its tiling, and
+    the packed layout needs the resized block_len to stay >= 2. The runner
+    trims Ergo's sliding-window tables to 24 blocks of 32 (s_prior 768), where
+    it resizes to 1 for every batch size (NCC_INKI016 on device), while 32
+    blocks (s_prior 1024) resize to 4. So widen the table in steps that keep
+    s_prior a multiple of LNC * P_MAX (Ergo runs at LNC=2) until the bucket is
+    viable. The extra entries point at the null block; the decode mask already
+    hides every slot at or past a sequence's position, so they are never read
+    into the result. Shapes are static per bucket, so warm-up and runtime agree.
+    """
+    rows, width = block_table.shape
+    step = max(1, (2 * 128) // block_size)
+    target = width
+    for _ in range(16):
+        if packed_fp8_viable_for_bucket(block_size, rows, q_heads, s_active, target * block_size):
+            break
+        target += step
+    else:
+        raise NotImplementedError(
+            f"no packed FP8 decode width found from {width} blocks of {block_size} "
+            f"(batch {rows}, {q_heads} query heads)"
+        )
+    if target == width:
+        return block_table
+    pad = torch.zeros(rows, target - width, dtype=block_table.dtype, device=block_table.device)
+    return torch.cat((block_table, pad), dim=1)
 
 
 def _checkpoint_fingerprint(path: str) -> str:
@@ -240,13 +407,115 @@ class ErgoAttention(nn.Module):
         self.q_norm_weight = nn.Parameter(torch.ones(self.head_dim, dtype=self.dtype))
         self.k_norm_weight = nn.Parameter(torch.ones(self.head_dim, dtype=self.dtype))
 
+        # (cache dtype, packed K) when the runner binds this layer's FP8 cache as a
+        # uint8 (or legacy BF16) carrier (--kv-cache-dtype-skip-layers); None otherwise.
+        self._kv_view = None
         self.k_cache = None
         self.v_cache = None
         self.k_scale = None
         self.v_scale = None
         self.k_scale_float = 1.0
         self.v_scale_float = 1.0
+        # Packed FP8 K cache ([blocks, heads, block_size // 2, D, 2]); set by
+        # bind_kv_cache from the cache shape (neuron_config fp8_packed_kv).
+        self.fp8_packed = False
+        # Dequantization scales for segmented_attention_cp: [128, 1], one
+        # repeated scalar, applied as cached * scale (k_scale is the write-side
+        # multiplier, so these are its reciprocal).
+        self.k_dequant = None
+        self.v_dequant = None
         self._setup_weight_loaders(nq, nkv)
+
+    # The cache tensors are stored in _k_store / _v_store. A global layer with an FP8
+    # cache is bound by the runner as a carrier of the same bytes, and k_cache /
+    # v_cache reinterpret it here for the kernels (one bitcast per read, no reshape
+    # after it). The default carrier is uint8, already in the FP8 shape (V and plain K
+    # [nb, heads, block, D], packed K [nb, heads, block // 2, D, 2]): the bitcast is
+    # same-width. The legacy carrier is bf16 ([nb, heads, block // 2, D]), which needs
+    # a width-changing bitcast that the device compiler rejects at 2,048 or more
+    # blocks. Writes never go through these properties: they stay on the carrier
+    # (_write_kv_carrier), so the graph input keeps its dtype and no cache-sized
+    # bitcast surrounds a write.
+    @property
+    def k_cache(self):
+        c = self._k_store
+        if c is None or self._kv_view is None:
+            return c
+        dtype, packed = self._kv_view
+        if c.dtype == torch.uint8:
+            # uint8 carrier: already the final shape ([nb, heads, block, D], packed K
+            # [nb, heads, block // 2, D, 2]); a same-width bitcast.
+            return c.view(dtype)
+        if packed:
+            # [nb, heads, block // 2, D] bf16 -> [.., D, 2] fp8: the trailing-dim
+            # (add-dim) bitcast, with no reshape after it.
+            return c.unsqueeze(-1).view(dtype)
+        return self._as_rows(c).view(dtype)
+
+    @k_cache.setter
+    def k_cache(self, value):
+        self._k_store = value
+
+    @property
+    def v_cache(self):
+        c = self._v_store
+        if c is None or self._kv_view is None:
+            return c
+        if c.dtype == torch.uint8:
+            return c.view(self._kv_view[0])
+        return self._as_rows(c).view(self._kv_view[0])
+
+    @v_cache.setter
+    def v_cache(self, value):
+        self._v_store = value
+
+    def _prefill_bf16_cache(self, k_cache, v_cache):
+        """Packed FP8 global cache -> BF16 standard-layout K and V for the BF16 prefill kernel.
+
+        K [nb, heads, block // 2, D, 2] (positions 2j, 2j + 1 in lanes 0, 1) becomes
+        [nb, heads, block, D]; V [nb, heads, block, D] keeps its shape. The values are the
+        stored FP8 values divided by the write-side scale, which is what the packed-FP8
+        kernel dequantizes to (k_dequant = 1 / k_scale); FP8 -> BF16 is exact, so with a
+        scale of 1 the kernel reads the same numbers. The copy is cache-sized and lives
+        only for this layer's attention.
+        """
+        # Convert right after the read's same-width bitcast (elementwise); every reshape
+        # is on the BF16 copy, never on an FP8 view of the cache.
+        nb, heads, half, d, _ = k_cache.shape
+        k, v = self._dequant(k_cache, self.k_scale_float), self._dequant(v_cache, self.v_scale_float)
+        k = k.transpose(3, 4).reshape(nb, heads, half * 2, d)
+        return k.contiguous(), v.contiguous()
+
+    def _dequant(self, cache, scale: float):
+        if scale != 1.0:
+            return (cache.to(torch.float32) / scale).to(self.dtype)
+        return cache.to(self.dtype)
+
+    @staticmethod
+    def _as_rows(c):
+        """[nb, heads, block // 2, D] bf16 carrier -> [nb, heads, block, D // 2] bf16.
+
+        A same-dtype reshape (the bytes are position-major), done BEFORE any dtype
+        view so that no reshape follows a width-changing bitcast.
+        """
+        nb, h, half, d = c.shape
+        return c.view(nb, h, half * 2, d // 2)
+
+    def set_kv_cache_scales(self, k_scale: float, v_scale: float, device) -> None:
+        """Set every form of the K/V cache scales together.
+
+        k_scale / v_scale multiply K / V before the FP8 cast (write side);
+        k_scale_float / v_scale_float fold the inverse into softmax_scale and
+        W_out (decode, sliding prefill); k_dequant / v_dequant are the [128, 1]
+        dequant tensors segmented_attention_cp multiplies the cache by (global
+        prefill), i.e. 1 / scale. Any loader of calibrated scales must use this
+        method so the forms cannot disagree.
+        """
+        self.k_scale = torch.full((1, 1), k_scale, dtype=torch.bfloat16, device=device)
+        self.v_scale = torch.full((1, 1), v_scale, dtype=torch.bfloat16, device=device)
+        self.k_scale_float, self.v_scale_float = float(k_scale), float(v_scale)
+        self.k_dequant = torch.full((128, 1), 1.0 / k_scale, dtype=torch.float32, device=device)
+        self.v_dequant = torch.full((128, 1), 1.0 / v_scale, dtype=torch.float32, device=device)
 
     def _setup_weight_loaders(self, nq: int, nkv: int):
         D, hpr, kvpr = self.head_dim, self.num_heads_per_rank, self.num_kv_heads_per_rank
@@ -284,21 +553,76 @@ class ErgoAttention(nn.Module):
             return torch.ones_like(cos), torch.zeros_like(sin)
         return cos, sin
 
-    def _write_kv(self, k, v, slot_mapping, block_size: int, prescaled: bool = False):
-        """Write rows in head-major (head, token) order into the paged cache."""
+    def _write_kv(
+        self, k, v, slot_mapping, block_size: int, prescaled: bool = False, one_row_per_slot: bool = False
+    ):
+        """Write rows in head-major (head, token) order into the paged cache.
+
+        one_row_per_slot: the caller guarantees one token per request (decode), so a
+        packed K slot gets at most one live row and the one-pass K write is exact.
+        """
         nkh, D = self.num_kv_heads_per_rank, self.head_dim
-        if self.k_cache.dtype in _FP8_DTYPES and not prescaled:
+        view = getattr(self, "_kv_view", None)  # (dtype, packed) of a carrier
+        cache_dtype = view[0] if view is not None else self.k_cache.dtype
+        if cache_dtype in _FP8_DTYPES and not prescaled:
             k_flat = (k.reshape(-1, D) * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
             v_flat = (v.reshape(-1, D) * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+        elif cache_dtype in _FP8_DTYPES and _FP8_DECODE_CLAMP:
+            # Prescaled rows (decode): no scale, but the same saturation. Through float32
+            # so rows that come back as FP8 already are clamped by value, not by byte.
+            k_flat = k.reshape(-1, D).float().clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+            v_flat = v.reshape(-1, D).float().clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
         else:
             k_flat, v_flat = k.reshape(-1, D), v.reshape(-1, D)
-        blocks, pos = paged_slot_indices(slot_mapping, block_size, self.k_cache.shape[0])
+        num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]
+        blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
         heads = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
             slot_mapping.shape[0]
         )
         index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
-        self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
+        if view is not None:
+            self._write_kv_carrier(k_flat, v_flat, index, one_row_per_slot)
+            return
         self.v_cache.index_put_(index, v_flat.to(self.v_cache.dtype))
+        if self.fp8_packed:
+            # A plain FP8 cache (FP8-only buffer, or VLLM_NEURON_FP8_KV_CARRIER=separate_fp8).
+            # The one-pass write only gathers, selects and scatters, so it works on FP8
+            # elements as on bytes.
+            if one_row_per_slot and _FP8_DECODE_ONE_PASS:
+                _write_packed_k_bytes_one_pass(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
+            else:
+                _write_packed_k(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
+        else:
+            self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
+
+    def _write_kv_carrier(self, k_flat, v_flat, index, one_row_per_slot: bool = False):
+        """Write into a carrier-bound FP8 cache (uint8 or BF16) at the carrier level.
+
+        The cache is never reinterpreted as FP8 on the write path: only the new rows
+        are (T x D bytes), bitcast to the BF16 words that hold them and index_put_
+        onto the graph input, as a BF16 layer does. So the traced graph has no
+        cache-sized dtype view around the write, and the mutated input stays the
+        bf16 tensor the runner bound.
+        """
+        dtype, packed = self._kv_view
+        if self._k_store.dtype == torch.uint8:
+            # uint8 carrier: the new rows are bitcast to uint8 (same width) and written
+            # onto the graph input as it is bound; the cache is never viewed.
+            self._v_store.index_put_(index, v_flat.to(dtype).view(torch.uint8))
+            if packed:
+                one_pass = one_row_per_slot and _FP8_DECODE_ONE_PASS
+                write = _write_packed_k_bytes_one_pass if one_pass else _write_packed_k_bytes
+                write(self._k_store, k_flat.to(dtype).view(torch.uint8), *index)
+            else:
+                self._k_store.index_put_(index, k_flat.to(dtype).view(torch.uint8))
+            return
+        self._as_rows(self._v_store).index_put_(index, v_flat.to(dtype).view(torch.bfloat16))
+        if packed:
+            _write_packed_k_words(self._k_store, k_flat.to(dtype), *index)
+        else:
+            self._as_rows(self._k_store).index_put_(
+                index, k_flat.to(dtype).view(torch.bfloat16)
+            )
 
     # -- forward --------------------------------------------------------------
 
@@ -341,10 +665,18 @@ class ErgoAttention(nn.Module):
             # Non-owned tokens were written to the null block (slot mapping);
             # attend gathered Q heads to the local token shard, LSE-merge.
             prior = md.get("cached_seq_len")
+            if self.fp8_packed and (self.k_dequant is None or self.v_dequant is None):
+                raise RuntimeError(
+                    "packed FP8 KV cache without dequant scales; set them with set_kv_cache_scales"
+                )
+            k_cache, v_cache, fp8_packed = self.k_cache, self.v_cache, self.fp8_packed
+            if fp8_packed and _FP8_PREFILL_BF16:
+                k_cache, v_cache = self._prefill_bf16_cache(k_cache, v_cache)
+                fp8_packed = False
             out = NF.segmented_attention_cp(
                 q=q,
-                k_cache=self.k_cache,
-                v_cache=self.v_cache,
+                k_cache=k_cache,
+                v_cache=v_cache,
                 block_tables=md["block_table_tensor"],
                 prior_tokens=prior // self.dcp_size if prior is not None else None,
                 block_size=md["block_size"],
@@ -355,6 +687,9 @@ class ErgoAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=True,
                 tp_out=True,
+                fp8_packed=fp8_packed,
+                k_scale=self.k_dequant if fp8_packed else None,
+                v_scale=self.v_dequant if fp8_packed else None,
             )
         elif kv_segment_size:
             out = NF.segmented_attention(
@@ -369,6 +704,7 @@ class ErgoAttention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=True,
                 tp_out=True,
+                fp8_packed=self.fp8_packed,
             )
             if self.v_scale_float != 1.0:
                 out = out / self.v_scale_float
@@ -429,6 +765,14 @@ class ErgoAttention(nn.Module):
         tokens, hidden = hidden_states.shape
         S = tokens // B
         assert tokens == B * S
+        if self.fp8_packed and self.dcp_size == 1:
+            # Sliding-window layers: the trimmed table (768 tokens) is too narrow
+            # for the packed FP8 kernel. Global (DCP) layers use the 64K/256K
+            # decode_context_length_buckets, which are viable; widening them would
+            # also have to widen the shared DCP decode mask, so it is not done here.
+            block_table = _widen_block_table_for_packed_fp8(
+                block_table, block_size, self.num_heads_per_rank, S
+            )
         half_d = self.head_dim // 2
 
         cos, sin = self._rope(position_embeddings)
@@ -463,9 +807,14 @@ class ErgoAttention(nn.Module):
                 dtype=self.dtype, device=hidden_states.device,
             )
 
-        fp8_kv = self.k_cache.dtype in _FP8_DTYPES
-        k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 else self.k_cache
-        v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
+        view = getattr(self, "_kv_view", None)
+        fp8_kv = (view[0] if view is not None else self.k_cache.dtype) in _FP8_DTYPES
+        # One KV head per core: drop the head dim (packed K is one dim higher).
+        k_cache, v_cache = self.k_cache, self.v_cache  # one bitcast each for a carrier layer
+        if k_cache.dim() == (5 if self.fp8_packed else 4):
+            k_cache = k_cache.squeeze(1)
+        if v_cache.dim() == 4:
+            v_cache = v_cache.squeeze(1)
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
         out, K_new, V_new = NF.attention_decode(
@@ -498,6 +847,7 @@ class ErgoAttention(nn.Module):
             out_in_sb=False,
             k_scale=self.k_scale if fp8_kv else None,
             v_scale=self.v_scale if fp8_kv else None,
+            fp8_packed=self.fp8_packed,
             attention_dp=1,
             attention_dp_group=None,
             attention_dp_rank=0,
@@ -508,7 +858,11 @@ class ErgoAttention(nn.Module):
         # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
         k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
         v_rows = V_new.reshape(B * S, self.head_dim)
-        self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv)
+        # One token per request (S == 1): each live row writes its request's own last
+        # block, which no other request shares, so packed K slots never collide.
+        self._write_kv(
+            k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, one_row_per_slot=(S == 1)
+        )
         if self.world_size > 1:
             if self.fp32_collectives:
                 out = out.float()
@@ -655,6 +1009,10 @@ class ErgoModel(nn.Module):
 
 
 class ErgoForCausalLM(nn.Module):
+    # --kv-cache-dtype-skip-layers: _load_kv_cache_scales and the attention
+    # read/write follow kv_cache_dtype_for_layer per layer (the runner checks this).
+    supports_kv_cache_dtype_skip_layers = True
+
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
@@ -757,8 +1115,15 @@ class ErgoForCausalLM(nn.Module):
             name = f"layers.{i}.self_attn"
             if name not in kv_caches:
                 raise KeyError(f"KV cache for layer {name} not initialized")
-            layer.self_attn.k_cache = kv_caches[name][0]
-            layer.self_attn.v_cache = kv_caches[name][1]
+            k_cache, v_cache = kv_caches[name][0], kv_caches[name][1]
+            attn = layer.self_attn
+            # FP8 layer bound as a uint8 carrier (runner, --kv-cache-dtype-skip-layers).
+            attn._kv_view = getattr(self, "_kv_cache_views", {}).get(name)
+            attn.k_cache = k_cache
+            attn.v_cache = v_cache
+            # The runner allocates K one dim higher (swizzled pairs) when
+            # neuron_config fp8_packed_kv is set with an FP8 KV cache.
+            attn.fp8_packed = attn.k_cache.dim() == attn.v_cache.dim() + 1
 
     # -- weights --------------------------------------------------------------
 
@@ -843,12 +1208,19 @@ class ErgoForCausalLM(nn.Module):
 
     def _load_kv_cache_scales(self, device):
         from vllm.config import get_current_vllm_config
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            kv_cache_dtype_for_layer,
+        )
 
-        if get_current_vllm_config().cache_config.cache_dtype not in QUANTIZED_KV_CACHE_DTYPES:
-            return
+        cache_config = get_current_vllm_config().cache_config
         for layer in self.model.layers:
             attn = layer.self_attn
-            attn.k_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-            attn.v_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-            attn.k_scale_float = attn.v_scale_float = 1.0
+            # Only layers whose KV cache is quantized (the same rule as the runner's
+            # specs). A BF16 layer (--kv-cache-dtype-skip-layers) keeps no scales,
+            # so its read never divides by a scale its write did not apply.
+            dtype = kv_cache_dtype_for_layer(cache_config, attn.layer_idx, attn.sliding_window)
+            if dtype not in QUANTIZED_KV_CACHE_DTYPES:
+                continue
+            # The checkpoint has no KV scales; a calibrated loader would pass them here.
+            attn.set_kv_cache_scales(1.0, 1.0, device)

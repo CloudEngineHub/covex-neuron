@@ -96,6 +96,28 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_ERGO_PREFILL_FP32_ACC` | `0` | `1` sums a token's experts on each core in an FP32 output during prefill (SemiAnalysis SA-3; +5.6–6.0% prefill latency, GSM8K 93.93% → 94.24%). `0` sums in BF16 (bit-identical to stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
 | `VLLM_NEURON_ERGO_FP32_COLLECTIVES` | `0` | `1` keeps cross-chip TP/EP collectives (attention, layer-0 dense MLP, MoE `routed`+`shared`) in FP32 across 64 ranks (SemiAnalysis SA-4; batch-1 decode +0.87%, batch-24 decode +2.36%, prefill +6.4–8.0%, GSM8K 94.31% → 93.86%). `0` reduces in BF16 (stock). Use a separate `VLLM_CACHE_ROOT` when toggling this flag |
+| `VLLM_NEURON_KV_SPLIT_POOL` | `0` | `1` splits the KV pool into an FP8 global pool and a BF16 sliding pool (see Split KV pool) |
+| `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` | `4600` | S, the block ids of the sliding pool, with the split |
+| `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` | `1` | Prefill chunks in flight, for the sizing rule and its warning |
+
+### FP8 KV cache
+
+The factory accepts FP8 only on the global layers, with the sliding-window layers kept in BF16:
+`--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window` together with `"fp8_packed_kv": true` in
+`neuron_config`. It refuses FP8 on all layers (no `--kv-cache-dtype-skip-layers sliding_window`) and FP8 without
+`fp8_packed_kv`.
+
+#### Split KV pool (`VLLM_NEURON_KV_SPLIT_POOL=1`)
+
+The four KV groups (three sliding-window, one global) split into two disjoint byte ranges so no two layers of different dtypes share bytes:
+
+- **Global pool, G ids:** the 16 FP8 global layers, `layer_stride = G` pages, bound directly as FP8 (no carrier, no
+  second allocation, no extra bytes outside vLLM's budget).
+- **Sliding pool, S ids:** the 48 BF16 sliding layers (three groups of 16, which still share bytes with each other and
+  have one dtype), after the global range. G + S is the stock id count N, so the bytes are the stock bytes.
+- A second block pool serves the sliding groups. A request that cannot get sliding blocks is not scheduled and the
+  scheduler preempts, as it does for global blocks.
+- **Sizing S:** `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` (default 4600). The compile-cache key includes S when enabled.
 
 ## Compatibility Matrix
 
@@ -103,7 +125,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|---|---|---|---|---|
 | `trn2.48xlarge` | 2.33 | 0.29.0 / 0.29.0.1.2.0 | 3.14 | TP=64, DCP=8, LNC=2 | 524,288 | BF16 | tested (accuracy and AgentX c1–c32) |
 | `trn2.48xlarge` | 2.33 | 0.29.0 / 0.29.0.1.2.0 | 3.14 | other TP/DCP | – | – | untested |
-| any | – | – | – | – | – | FP8 | not supported yet (refused by the factory) |
+| any | – | – | – | – | – | FP8 on all layers, or without `fp8_packed_kv` | refused by the factory |
 
 All results below used the same image, `ami-0a26df1b2cb2612ec` (us-east-2, Neuron DLAMI with vLLM 0.29.0.1.2.0 and SDK
 2.33.1): `neuronx-cc` 2.28.7631.0, `nki` 0.7.0, `torch` 2.13.0, `transformers` 5.17.0, Neuron driver 2.31.8.0,
