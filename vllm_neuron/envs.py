@@ -45,9 +45,26 @@ if TYPE_CHECKING:
     VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP: Optional[str] = None
     VLLM_NEURON_DECODE_STEPS_PER_PREFILL: Optional[str] = None
     VLLM_NEURON_DECODE_TARGET_MS: Optional[str] = None
-    # Path of a key=value file the scheduler re-reads for the three options
-    # above while the server runs (benchmark sweeps). See NeuronScheduler.
+    VLLM_NEURON_PREFIX_REFRESH_S: Optional[str] = None
+    VLLM_NEURON_TTFT_GUARD_S: Optional[str] = None
+    VLLM_NEURON_TTFT_GUARD_TARGET_MS: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
+    # Path of a key=value file the scheduler re-reads for the scheduler
+    # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
+    # Path of a jsonl file for the prefix-cache eviction and request admission log
+    # (rank 0 only; unset: off). The control file's eviction_log key switches it on
+    # and off while the server runs; this is its start-up value. See
+    # vllm_neuron/vllm/core/eviction_log.py.
+    VLLM_NEURON_EVICTION_LOG: Optional[str] = None
+    # File the scheduler appends one jsonl record per engine step to (sched_ms, step
+    # time, engine gap, kind, rows, tokens; engine-core process only, workers are not
+    # timed). Unset: no trace, no file. See
+    # vllm_neuron/vllm/core/step_trace.py. The control file's step_trace key switches
+    # it on and off while the server runs; this is its start-up value.
+    VLLM_NEURON_STEP_TRACE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -357,9 +374,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_NEURON_DECODE_STEPS_PER_PREFILL"
     ),
     "VLLM_NEURON_DECODE_TARGET_MS": lambda: os.getenv("VLLM_NEURON_DECODE_TARGET_MS"),
+    # prefix_refresh_s, ttft_guard_s, ttft_guard_target_ms: see NeuronScheduler.
+    "VLLM_NEURON_PREFIX_REFRESH_S": lambda: os.getenv("VLLM_NEURON_PREFIX_REFRESH_S"),
+    "VLLM_NEURON_TTFT_GUARD_S": lambda: os.getenv("VLLM_NEURON_TTFT_GUARD_S"),
+    "VLLM_NEURON_TTFT_GUARD_TARGET_MS": lambda: os.getenv(
+        "VLLM_NEURON_TTFT_GUARD_TARGET_MS"
+    ),
+    # waiting_order (fcfs | uncached_first | aged_cost), waiting_order_age_s,
+    # waiting_order_boost: see NeuronScheduler.
+    "VLLM_NEURON_WAITING_ORDER": lambda: os.getenv("VLLM_NEURON_WAITING_ORDER"),
+    "VLLM_NEURON_WAITING_ORDER_AGE_S": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_AGE_S"
+    ),
+    "VLLM_NEURON_WAITING_ORDER_BOOST": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_BOOST"
+    ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
     ),
+    "VLLM_NEURON_EVICTION_LOG": lambda: os.getenv("VLLM_NEURON_EVICTION_LOG"),
+    # Per-step jsonl trace of the engine loop; unset (or empty) is off.
+    "VLLM_NEURON_STEP_TRACE": lambda: os.getenv("VLLM_NEURON_STEP_TRACE") or None,
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600

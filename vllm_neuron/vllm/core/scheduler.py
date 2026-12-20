@@ -38,6 +38,8 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.vllm.core.eviction_log import EvictionLog
+from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -454,7 +456,58 @@ class NeuronScheduler(Scheduler):
             "decode_target_ms": _scheduler_option(
                 neuron_config, "decode_target_ms", 0.0
             ),
+            # prefix_refresh_s > 0: at most this often, move the cached blocks of
+            # the waiting requests' prompt prefixes that no request holds to the
+            # most-recently-used end of the free queue, so LRU eviction takes the
+            # prefixes of conversations with no request waiting first. Under a
+            # long queue (AgentX c24: ~24 waiting, ~1,000 s each) the pool turns
+            # over before a request reaches the front, and its prefix, cached
+            # when its previous turn ended, is gone. Eviction order only: no
+            # block is held, the free count does not change.
+            "prefix_refresh_s": _scheduler_option(
+                neuron_config, "prefix_refresh_s", 0.0
+            ),
+            # ttft_guard_s > 0: while the oldest waiting request (no token
+            # computed yet) has waited at least this long, the decode turns use
+            # ttft_guard_target_ms in place of decode_target_ms (0: the floor,
+            # decode_steps_per_prefill), so the prefill gets a larger share of
+            # the time until the queue is younger again.
+            "ttft_guard_s": _scheduler_option(neuron_config, "ttft_guard_s", 0.0),
+            "ttft_guard_target_ms": _scheduler_option(
+                neuron_config, "ttft_guard_target_ms", 0.0
+            ),
+            # waiting_order "uncached_first": when a new prefill may start, the
+            # waiting requests that have not started are ordered by the prompt
+            # tokens they still have to compute (fewest first; FCFS among
+            # equals). A request whose prefix is still cached goes before its
+            # prefix is evicted, and the prefill slot does the least work per
+            # request (SGLang shortest-prefill-first, TensorRT-LLM
+            # shortest_uncached_first). waiting_order_age_s > 0 bounds the
+            # starvation: requests waiting that long go first, oldest first.
+            # "aged_cost" orders by uncached tokens minus waiting_order_boost x
+            # seconds waited: a request is passed by free newcomers for about
+            # uncached / boost seconds, so large requests reach the front at
+            # different times (waiting_order_age_s is not used).
+            # "fcfs" (default) keeps the arrival order.
+            "waiting_order": _scheduler_option(neuron_config, "waiting_order", "fcfs"),
+            "waiting_order_age_s": _scheduler_option(
+                neuron_config, "waiting_order_age_s", 0.0
+            ),
+            "waiting_order_boost": _scheduler_option(
+                neuron_config, "waiting_order_boost", 1000.0
+            ),
         }
+        # request id -> (uncached prompt tokens, scheduler clock when looked up).
+        self._uncached_tokens: dict[str, tuple[int, float]] = {}
+        self._prefix_refreshed_at: float | None = None
+        self._optional_failed: set[str] = set()
+        self.prefix_refresh_blocks_moved = 0
+        self._refresh_calls = 0
+        self._refresh_seconds = 0.0
+        self._refresh_logged_at: float | None = None
+        # request id -> scheduler clock when first seen waiting (ttft_guard_s).
+        self._waiting_seen: dict[str, float] = {}
+        self._ttft_guard_on = False
         self._set_scheduler_options(self._startup_scheduler_options)
         # Prefill-chunk steps scheduled since the decodes last had their turn,
         # and interleaved decode steps run in the current turn.
@@ -469,11 +522,35 @@ class NeuronScheduler(Scheduler):
         self._logged_decode_steps: int | None = None
         self._clock = time.monotonic
         # Optional control file (VLLM_NEURON_SCHEDULER_CONTROL_FILE) for
-        # benchmark sweeps: the three options above are read from it again
+        # benchmark sweeps: the options above are read from it again
         # while the server runs, so one server start serves several settings.
         # Step times are then measured from the start, so that a target set
         # later has measurements at once.
         self._control_file = envs.VLLM_NEURON_SCHEDULER_CONTROL_FILE or None
+        # Optional eviction / admission log (VLLM_NEURON_EVICTION_LOG, rank 0) and
+        # per-step trace (VLLM_NEURON_STEP_TRACE). The two variables are read here and
+        # never again; they are the start-up values of the control file's
+        # eviction_log and step_trace keys, which switch each log on or off while
+        # the server runs. _diag_requested: the path last asked for (the variable at
+        # first), so that a re-read of the control file acts only on a change.
+        self._startup_diag = {
+            "eviction_log": envs.VLLM_NEURON_EVICTION_LOG or "",
+            "step_trace": envs.VLLM_NEURON_STEP_TRACE or "",
+        }
+        self._diag_requested = dict(self._startup_diag)
+        self._eviction_rank = getattr(
+            vllm_config.parallel_config, "data_parallel_rank", 0
+        )
+        self._eviction_block_size = block_size
+        self._eviction_log = EvictionLog.from_env(
+            envs.VLLM_NEURON_EVICTION_LOG,
+            self._eviction_rank,
+            lambda: self._clock(),
+            block_size,
+        )
+        self._attach_eviction_log()
+        # None when off: schedule() and update_from_output() then do one attribute test.
+        self._step_trace = self._open_step_trace(self._startup_diag["step_trace"])
         self._control_checked_at: float | None = None
         self._control_mtime: int | None = None
         self._log_scheduler_options()
@@ -518,9 +595,39 @@ class NeuronScheduler(Scheduler):
             raise ValueError(f"decode_steps_per_prefill must be >= 1, got {m}")
         if not target_ms >= 0:
             raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
+        refresh_s = float(options.get("prefix_refresh_s", 0.0))
+        order = str(options.get("waiting_order", "fcfs")).strip().lower()
+        if order not in ("fcfs", "uncached_first", "aged_cost"):
+            raise ValueError(
+                "waiting_order must be fcfs, uncached_first or aged_cost, "
+                f"got {order!r}"
+            )
+        order_boost = float(options.get("waiting_order_boost", 1000.0))
+        if not (order_boost > 0 and math.isfinite(order_boost)):
+            raise ValueError(
+                f"waiting_order_boost must be > 0 and finite, got {order_boost}"
+            )
+        order_age_s = float(options.get("waiting_order_age_s", 0.0))
+        if not order_age_s >= 0:
+            raise ValueError(f"waiting_order_age_s must be >= 0, got {order_age_s}")
+        guard_s = float(options.get("ttft_guard_s", 0.0))
+        guard_target_ms = float(options.get("ttft_guard_target_ms", 0.0))
+        for key, value in (
+            ("prefix_refresh_s", refresh_s),
+            ("ttft_guard_s", guard_s),
+            ("ttft_guard_target_ms", guard_target_ms),
+        ):
+            if not value >= 0:
+                raise ValueError(f"{key} must be >= 0, got {value}")
         self.prefill_chunks_per_decode_step = n
         self.decode_steps_per_prefill = m
         self.decode_target_s = target_ms / 1e3
+        self.prefix_refresh_s = refresh_s
+        self.ttft_guard_s = guard_s
+        self.ttft_guard_target_s = guard_target_ms / 1e3
+        self.waiting_order = order
+        self.waiting_order_age_s = order_age_s
+        self.waiting_order_boost = order_boost
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -539,15 +646,265 @@ class NeuronScheduler(Scheduler):
             )
         elif self._control_file:
             logger.info("Decode steps between prefill chunks: off.")
+        if self.prefix_refresh_s:
+            logger.info(
+                "Waiting requests' cached prefixes moved to the MRU end of the "
+                "free queue every %g s (prefix_refresh_s).",
+                self.prefix_refresh_s,
+            )
+        if self.waiting_order == "aged_cost":
+            logger.info(
+                "Waiting requests ordered aged_cost when a prefill may start: "
+                "waiting_order=aged_cost boost=%g tok/s (uncached tokens minus "
+                "boost x seconds waited).",
+                self.waiting_order_boost,
+            )
+            if self.waiting_order_age_s:
+                logger.info(
+                    "waiting_order_age_s=%g is not used with aged_cost.",
+                    self.waiting_order_age_s,
+                )
+        elif self.waiting_order != "fcfs":
+            logger.info(
+                "Waiting requests ordered %s when a prefill may start%s.",
+                self.waiting_order,
+                f", after those waiting {self.waiting_order_age_s:g} s or more"
+                if self.waiting_order_age_s
+                else "",
+            )
+        if self.ttft_guard_s:
+            logger.info(
+                "TTFT guard: while a request has waited %g s or more, decode turns "
+                "use %s (ttft_guard_s, ttft_guard_target_ms).",
+                self.ttft_guard_s,
+                f"{self.ttft_guard_target_s * 1e3:g} ms per token"
+                if self.ttft_guard_target_s
+                else "decode_steps_per_prefill",
+            )
 
     def _measures_step_times(self) -> bool:
-        return bool(self.decode_target_s or self._control_file)
+        return bool(
+            self.decode_target_s or self.ttft_guard_target_s or self._control_file
+        )
+
+    def _track_waiting(self) -> None:
+        """Remember when each waiting request that has not started was first
+        seen; drop the ones that left. Kept under every waiting_order, so that
+        a control-file flip to aged_cost finds the waits already counted."""
+        now = self._clock()
+        seen = self._waiting_seen
+        self._waiting_seen = {
+            req.request_id: seen.get(req.request_id, now)
+            for req in self.waiting
+            if req.num_computed_tokens == 0
+        }
+
+    def _update_ttft_guard(self) -> None:
+        """ttft_guard_s: track when each waiting request was first seen and
+        switch the guard on while the oldest has waited ttft_guard_s or more."""
+        self._track_waiting()
+        now = self._clock()
+        if not self.ttft_guard_s:
+            self._ttft_guard_on = False
+            return
+        oldest = min(self._waiting_seen.values(), default=now)
+        on = now - oldest >= self.ttft_guard_s
+        if on != self._ttft_guard_on:
+            self._ttft_guard_on = on
+            logger.info(
+                "TTFT guard %s: oldest waiting request %.0f s, %d waiting.",
+                "on" if on else "off",
+                now - oldest,
+                len(self._waiting_seen),
+            )
+
+    def _attach_eviction_log(self) -> None:
+        """Wrap the block pool of the current KV cache manager for the eviction
+        log. Does nothing when the log is off."""
+        if self._eviction_log is not None:
+            self._run_optional(
+                "eviction_log",
+                lambda: self._eviction_log.attach(
+                    getattr(self.kv_cache_manager, "block_pool", None)
+                ),
+            )
+
+    def _lookup_enabled(self, req) -> bool:
+        """Whether get_computed_blocks would read the prefix cache for req."""
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return False
+        return not getattr(req, "skip_reading_prefix_cache", False)
+
+    def _run_optional(self, name: str, fn) -> None:
+        """Run one of the optional TTFT features. If it raises, log it once and
+        turn the feature off for the rest of the run instead of failing the
+        engine step."""
+        if name in self._optional_failed:
+            return
+        try:
+            fn()
+        except Exception:
+            self._optional_failed.add(name)
+            logger.exception(
+                "%s failed and is switched off for the rest of this run.", name
+            )
+
+    def _order_waiting(self) -> None:
+        """waiting_order uncached_first / aged_cost: when no prefill is in
+        progress (a new one may start this step), put the waiting requests that
+        have not started in order. uncached_first: by uncached prompt tokens,
+        after any request waiting waiting_order_age_s or more (oldest first).
+        aged_cost: by uncached tokens minus waiting_order_boost x seconds
+        waited. Requests that have started or been preempted, grammar waiters and deferred requests keep their
+        place at the front. A request's uncached count is looked up at most
+        every 5 s (one lookup walks its block hashes)."""
+        if self._eviction_log is not None:
+            # Flags of an earlier pass are stale once this step skips the pass.
+            self._eviction_log.note_waiting_order({})
+        if self.waiting_order == "fcfs" or len(self.waiting) < 2:
+            return
+        if self.has_prefill_in_running:
+            return
+        manager = self.kv_cache_manager
+        now = self._clock()
+        fixed, movable = [], []
+        for req in self.waiting:
+            if (
+                req.num_computed_tokens == 0
+                and req.num_preemptions == 0
+                and not self._is_structured_output_grammar_waiter(req)
+                and req not in self.deferred_waiting
+            ):
+                movable.append(req)
+            else:
+                fixed.append(req)
+        if len(movable) < 2:
+            return
+        if "ttft_guard" in self._optional_failed:
+            # The waits are normally kept by _update_ttft_guard; without it
+            # they would stay empty and aged_cost would never age.
+            self._track_waiting()
+        cache = self._uncached_tokens
+        live = {}
+        for req in movable:
+            entry = cache.get(req.request_id)
+            if entry is None or now - entry[1] >= 5.0:
+                hit_tokens = 0
+                if self._lookup_enabled(req) and req.block_hashes:
+                    hit_tokens = manager.coordinator.find_longest_cache_hit(
+                        req.block_hashes, req.num_tokens - 1
+                    )[1]
+                entry = (req.num_prompt_tokens - hit_tokens, now)
+            live[req.request_id] = entry
+        self._uncached_tokens = live
+        age = self.waiting_order_age_s
+        boost = self.waiting_order_boost
+        aged_cost = self.waiting_order == "aged_cost"
+        seen = self._waiting_seen
+
+        def key(req):
+            waited = now - seen.get(req.request_id, now)
+            if aged_cost:
+                return live[req.request_id][0] - boost * waited
+            if age and waited >= age:
+                return (0, -waited)
+            return (1, live[req.request_id][0])
+
+        movable.sort(key=key)  # stable: FCFS among equals
+        self.waiting.clear()
+        self.waiting.extend(fixed + movable)
+        if self._eviction_log is not None:
+            self._eviction_log.note_waiting_order(
+                {
+                    req.request_id: bool(
+                        0
+                        < live[req.request_id][0]
+                        <= boost * (now - seen.get(req.request_id, now))
+                        if aged_cost
+                        else age and now - seen.get(req.request_id, now) >= age
+                    )
+                    for req in movable
+                }
+            )
+
+    def _refresh_waiting_prefixes(self) -> None:
+        """prefix_refresh_s: move the free cached blocks of every waiting
+        request's prompt prefix to the MRU end of the free queue, the request at
+        the head of the queue last (it is evicted last). Within a request the
+        first block goes last, as vLLM frees a request's blocks."""
+        if not self.prefix_refresh_s or not self.waiting:
+            return
+        now = self._clock()
+        if (
+            self._prefix_refreshed_at is not None
+            and now - self._prefix_refreshed_at < self.prefix_refresh_s
+        ):
+            return
+        self._prefix_refreshed_at = now
+        manager = self.kv_cache_manager
+        if not getattr(manager, "enable_caching", False):
+            return
+        started = time.perf_counter()
+        pool = manager.block_pool
+        queue = pool.free_block_queue
+        # block_id -> block, in the order they go back to the queue. Requests can
+        # share prefix blocks (system prompt, a parent's context): such a block
+        # is taken off the queue once and ends where the request nearest the
+        # head puts it. Every lookup runs first and the queue is changed only
+        # after all of them, so a failing lookup leaves the queue as it was.
+        moved: dict[int, object] = {}
+        for req in reversed(list(self.waiting)):
+            if (
+                req.num_computed_tokens
+                or not req.block_hashes
+                or not self._lookup_enabled(req)
+            ):
+                continue
+            hit = manager.coordinator.find_longest_cache_hit(
+                req.block_hashes, req.num_tokens - 1
+            )
+            blocks_per_group = hit[0]
+            for group in blocks_per_group:
+                for block in reversed(group):
+                    if (
+                        block.ref_cnt == 0
+                        and not block.is_null
+                        and getattr(block, "pool", None) in (None, pool)
+                    ):
+                        moved.pop(block.block_id, None)
+                        moved[block.block_id] = block
+        if moved:
+            for block in moved.values():
+                queue.remove(block)
+            queue.append_n(list(moved.values()))
+            self.prefix_refresh_blocks_moved += len(moved)
+        # Its cost on the scheduler thread, logged once a minute.
+        self._refresh_calls += 1
+        self._refresh_seconds += time.perf_counter() - started
+        if self._refresh_logged_at is None:
+            self._refresh_logged_at = now
+        elif now - self._refresh_logged_at >= 60.0:
+            logger.info(
+                "prefix_refresh_s: %d refresh(es), %.1f ms each on average, "
+                "%d blocks moved in all",
+                self._refresh_calls,
+                1e3 * self._refresh_seconds / self._refresh_calls,
+                self.prefix_refresh_blocks_moved,
+            )
+            self._refresh_logged_at = now
+            self._refresh_calls = 0
+            self._refresh_seconds = 0.0
 
     def _reload_control_file(self) -> None:
         """Re-read the control file at most once a second, when its mtime has
-        changed. Lines are key=value for the three scheduler options; a key
+        changed. Lines are key=value for the scheduler options; a key
         not in the file takes its start-up value, so an empty file restores
-        them. A missing file or a bad value keeps the current options."""
+        them. A missing file or a bad value keeps the current options.
+        eviction_log and step_trace take a file path (switch that log on, appending)
+        or off (switch it off); their start-up value is the environment variable. They
+        are applied after the numeric options, each on its own: a path that cannot be
+        opened is logged and leaves that log off, the options still apply."""
         if not self._control_file:
             return
         now = self._clock()
@@ -567,6 +924,7 @@ class NeuronScheduler(Scheduler):
             return
         self._control_mtime = mtime
         options = dict(self._startup_scheduler_options)
+        diag = dict(self._startup_diag)
         old = (
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
@@ -581,6 +939,9 @@ class NeuronScheduler(Scheduler):
                     raise ValueError(f"not key=value: {line!r}")
                 key, value = (part.strip() for part in line.split("=", 1))
                 key = key.lower().removeprefix("vllm_neuron_")
+                if key in diag:
+                    diag[key] = value
+                    continue
                 if key not in options:
                     raise ValueError(f"unknown option {key!r}")
                 options[key] = value
@@ -590,6 +951,7 @@ class NeuronScheduler(Scheduler):
                 "Scheduler control file %s ignored: %s", self._control_file, e
             )
             return
+        self._apply_diag_options(diag)
         new = (
             self.prefill_chunks_per_decode_step,
             self.decode_steps_per_prefill,
@@ -601,12 +963,21 @@ class NeuronScheduler(Scheduler):
             self._interleave_decode_steps = 0
             self._logged_decode_steps = None
         logger.info(
-            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d "
-            "decode_steps_per_prefill=%d decode_target_ms=%g",
+            "Scheduler control file %s read: prefill_chunks_per_decode_step=%d %s "
+            "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
+            "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
+            "waiting_order_age_s=%g waiting_order_boost=%g",
             self._control_file,
             new[0],
+            self._diag_state(),
             new[1],
             new[2] * 1e3,
+            self.prefix_refresh_s,
+            self.ttft_guard_s,
+            self.ttft_guard_target_s * 1e3,
+            self.waiting_order,
+            self.waiting_order_age_s,
+            self.waiting_order_boost,
         )
         self._log_scheduler_options()
 
@@ -666,11 +1037,14 @@ class NeuronScheduler(Scheduler):
         steps = self.decode_steps_per_prefill
         pre = self._step_time_ema.get("prefill")
         dec = self._step_time_ema.get("decode")
-        if self.decode_target_s and pre is not None and dec is not None:
+        target = (
+            self.ttft_guard_target_s if self._ttft_guard_on else self.decode_target_s
+        )
+        if target and pre is not None and dec is not None:
             need = (
                 self.prefill_chunks_per_decode_step
                 * pre
-                / max(0.25 * dec, self.decode_target_s - dec)
+                / max(0.25 * dec, target - dec)
             )
             steps = max(steps, min(self.max_decode_steps_per_prefill, math.ceil(need)))
             if steps != self._logged_decode_steps:
@@ -684,7 +1058,105 @@ class NeuronScheduler(Scheduler):
                 )
         return steps
 
+    def _open_step_trace(self, path: str) -> "StepTrace | None":
+        if not path:
+            return None
+        try:
+            trace = StepTrace(path)
+        except OSError:
+            logger.exception("Step trace file %s cannot be opened; no trace.", path)
+            return None
+        logger.info("Step trace on: %s", path)
+        return trace
+
+    def _set_step_trace(self, path: str) -> None:
+        """Control file step_trace: close the trace that is on, then open path for
+        append (empty: leave it off). A path that cannot be opened leaves it off."""
+        old, self._step_trace = self._step_trace, None
+        if old is not None:
+            old.close()
+            logger.info("Step trace off: %s", old.path)
+        self._step_trace = self._open_step_trace(path)
+
+    def _set_eviction_log(self, path: str) -> None:
+        """Control file eviction_log: switch off the log that is on (hooks taken off the
+        block pool, file closed), then open path for append and hook the pool (empty
+        path: leave it off). Rank != 0, or a path that cannot be opened, leaves it off."""
+        old, self._eviction_log = self._eviction_log, None
+        if old is not None:
+            old.close()
+            logger.info("Eviction log off: %s", old.path)
+        self._optional_failed.discard("eviction_log")
+        if not path:
+            return
+        log = EvictionLog.from_env(
+            path, self._eviction_rank, lambda: self._clock(), self._eviction_block_size
+        )
+        if log is None:
+            logger.warning(
+                "Eviction log %s not opened: only data-parallel rank 0 writes it "
+                "(this is rank %s).",
+                path,
+                self._eviction_rank,
+            )
+            return
+        try:
+            log.open()
+        except OSError:
+            logger.exception("Eviction log file %s cannot be opened; no log.", path)
+            return
+        log.note_start(self)
+        self._eviction_log = log
+        self._attach_eviction_log()
+        logger.info("Eviction log on: %s", path)
+
+    def _apply_diag_options(self, wanted: dict) -> None:
+        """Switch the eviction log and the step trace to the paths the control file
+        asks for ("off" or empty: off). A path already asked for is left alone, and a
+        failure in one does not stop the other."""
+        for key, setter in (
+            ("eviction_log", self._set_eviction_log),
+            ("step_trace", self._set_step_trace),
+        ):
+            path = wanted[key]
+            if path.lower() == "off":
+                path = ""
+            if path == self._diag_requested[key]:
+                continue
+            self._diag_requested[key] = path
+            try:
+                setter(path)
+            except Exception:
+                logger.exception("Control file %s=%s failed; it stays off.", key, path)
+
+    def _diag_state(self) -> str:
+        """The two logs' state for the control-file read line: path or off. The read line
+        puts them right after the first key, so a ``cut -c1-400`` of the line (the kit's
+        ctl_line) keeps both paths; the later keys keep their order."""
+        log = self._eviction_log
+        evict = (
+            log.path
+            if log is not None
+            and not log.failed
+            and "eviction_log" not in self._optional_failed
+            else "off"
+        )
+        trace = self._step_trace
+        return f"eviction_log={evict} step_trace={trace.path if trace is not None else 'off'}"
+
     def update_from_output(self, scheduler_output, model_runner_output):
+        trace = self._step_trace
+        if trace is None:
+            return self._update_from_output(scheduler_output, model_runner_output)
+        started = trace.begin_update(scheduler_output)
+        try:
+            return self._update_from_output(scheduler_output, model_runner_output)
+        finally:
+            trace.end_update(
+                scheduler_output, started, len(self.waiting) + len(self.running)
+            )
+
+    def _update_from_output(self, scheduler_output, model_runner_output):
         """Process output. Additionally, check if we can advance
         reqs with JF tokens in next iteration.
         """
@@ -2229,6 +2701,19 @@ class NeuronScheduler(Scheduler):
         return scheduler_output
 
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
+        trace = self._step_trace
+        if trace is None:
+            return self._schedule(throttle_prefills)
+        trace.begin_schedule()
+        output = self._schedule(throttle_prefills)
+        try:
+            kind = step_kind(self, output)
+        except Exception:
+            kind = "unknown"
+        trace.end_schedule(output, kind, len(self.waiting), len(self.running))
+        return output
+
+    def _schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule requests with prefill/decode separation and bucket padding.
 
         Flow:
@@ -2249,9 +2734,20 @@ class NeuronScheduler(Scheduler):
             SchedulerOutput with padded token counts for prefill requests.
         """
         self._reload_control_file()
+        if self._eviction_log is not None:
+            self._run_optional("eviction_log", self._track_waiting)
+        self._run_optional("ttft_guard", self._update_ttft_guard)
+        self._run_optional("prefix_refresh_s", self._refresh_waiting_prefixes)
+        if self._step_trace is None:
+            self._run_optional("waiting_order", self._order_waiting)
+        else:
+            order_started = time.perf_counter()
+            self._run_optional("waiting_order", self._order_waiting)
+            self._step_trace.note_order_waiting(time.perf_counter() - order_started)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
+            self._attach_eviction_log()
         logger.debug(
             "schedule() called in state %s (waiting=%d, kv_holding_waiting=%d, "
             "deferred=%d, running=%d)",
@@ -2618,6 +3114,15 @@ class NeuronScheduler(Scheduler):
                 self._release_dispatched_producers()
             )
 
+        if self._eviction_log is not None and not self._eviction_log.failed:
+            self._run_optional(
+                "eviction_log",
+                lambda: self._eviction_log.end_step(
+                    self,
+                    scheduler_output,
+                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                ),
+            )
         return scheduler_output
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
