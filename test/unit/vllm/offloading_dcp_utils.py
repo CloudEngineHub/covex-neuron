@@ -140,6 +140,13 @@ class DeviceCaches:
     def slab(self, layer: int, kv: int) -> torch.Tensor:
         return self.buffers[layer][kv]
 
+    def group_slab(self, group: int, layer: int, kv: int) -> torch.Tensor:
+        """The K or V slab of buffer ``layer`` that KV cache group ``group`` reads and writes."""
+        return self.buffers[layer][kv]
+
+    def all_buffers(self) -> list[torch.Tensor]:
+        return self.buffers
+
 
 def make_device_caches(
     geometry: Geometry,
@@ -200,6 +207,7 @@ def make_vllm_config(
     cpu_bytes_to_use: int = 4 << 20,
     max_model_len: int = 4096,
     max_num_batched_tokens: int = 2048,
+    backend: str | None = None,
 ):
     """A real ``VllmConfig`` of a small model, set to DCP and the offloading connector.
 
@@ -247,18 +255,28 @@ def make_vllm_config(
         kv_connector_extra_config=extra_config,
         kv_load_failure_policy="recompute",
     )
-    vllm_config = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        kv_transfer_config=kv_transfer_config,
-        device_config=DeviceConfig("cpu"),
-        attention_config=AttentionConfig(backend=None),
-    )
+    # DCP is set below, after the platform check; the split pool's check needs it (and the FP8
+    # dtypes), so a split-pool test builds the config with the flag off and turns it on after.
+    split_flag = os.environ.pop("VLLM_NEURON_KV_SPLIT_POOL", None)
+    try:
+        vllm_config = VllmConfig(
+            scheduler_config=scheduler_config,
+            model_config=model_config,
+            cache_config=cache_config,
+            kv_transfer_config=kv_transfer_config,
+            device_config=DeviceConfig("cpu"),
+            attention_config=AttentionConfig(backend=None),
+        )
+    finally:
+        if split_flag is not None:
+            os.environ["VLLM_NEURON_KV_SPLIT_POOL"] = split_flag
     parallel_config = vllm_config.parallel_config
     parallel_config.decode_context_parallel_size = geometry.dcp
     parallel_config.tensor_parallel_size = world_size
     parallel_config.world_size = world_size
+    if backend is not None:
+        # The platform picks "uni" on a CPU host; the async mode checks for mp.
+        parallel_config.distributed_executor_backend = backend
     return vllm_config
 
 
@@ -344,6 +362,7 @@ def make_ranks(
     count: int | None = None,
     extra: dict | None = None,
     fill: bool = True,
+    backend: str | None = None,
 ) -> list[Rank]:
     """Register ``count`` (default ``dcp``) workers, each with its own device buffers."""
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -352,7 +371,7 @@ def make_ranks(
         NeuronOffloadingConnector,
     )
 
-    vllm_config = make_vllm_config(geometry, extra=extra)
+    vllm_config = make_vllm_config(geometry, extra=extra, backend=backend)
     ranks = []
     for index in range(geometry.dcp if count is None else count):  # one rank each
         connector = NeuronOffloadingConnector(
@@ -402,6 +421,7 @@ class SchedulerRig:
         cpu_bytes_to_use: int = 4 << 20,
         max_num_batched_tokens: int = 4096,
         specs: list[kci.KVCacheSpec] | None = None,
+        kv_cache_config: kci.KVCacheConfig | None = None,
     ):
         from vllm.config import set_current_vllm_config
         from vllm.utils.hashing import sha256
@@ -422,8 +442,11 @@ class SchedulerRig:
             cpu_bytes_to_use=cpu_bytes_to_use,
             max_num_batched_tokens=max_num_batched_tokens,
         )
-        self.kv_cache_config = make_kv_cache_config(geometry, num_blocks, specs=specs)
-        self.vllm_config.cache_config.num_gpu_blocks = num_blocks
+        # A split pool config is passed in; its num_blocks is the global pool's.
+        self.kv_cache_config = kv_cache_config or make_kv_cache_config(
+            geometry, num_blocks, specs=specs
+        )
+        self.vllm_config.cache_config.num_gpu_blocks = self.kv_cache_config.num_blocks
         # As EngineCore does before it builds the scheduler: the smallest block size of
         # the groups, not the runner's (global) block size.
         self.vllm_config.cache_config.block_size = min(
