@@ -32,11 +32,20 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.sampling_params import SamplingType
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm_neuron.utils.dtype_utils import kv_cache_dtype_str_to_dtype
+from vllm_neuron.utils.dtype_utils import (
+    kv_cache_dtype_for_layer,
+    kv_cache_dtype_skip_layers_apply,
+    kv_cache_dtype_str_to_dtype,
+)
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.vllm.patches.split_kv_pool_patch import (
+    is_split_config,
+    tensor_num_blocks,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -779,6 +788,72 @@ def encoder_cache_item_rows(
 
 
 # TODO: Inherit from LoRAModelRunnerMixin to support LoRA
+def _fp8_kv_carrier_mode() -> str:
+    """Which carrier binds an FP8 layer that shares a buffer with BF16 layers.
+
+    ``uint8`` (default): a uint8 tensor over the same bytes that has its own storage
+    object, so every graph input has one dtype per storage object and the model
+    reinterprets it as FP8 with a same-width bitcast. ``bf16``: a BF16 view of the same
+    bytes; the model narrows it to FP8 in the graph, which the device compiler rejects at
+    2,048 or more blocks (12-12 probe). Kept only to compare against the uint8 carrier.
+    ``separate``: a uint8 tensor over its own allocation, not the bytes of the BF16 layers,
+    so no two graph inputs overlap at all. It costs one extra buffer per FP8 layer (not in
+    vLLM's block budget) and is the fallback if the device shows that two mutated inputs
+    over the same bytes do not both keep their writes (probe case q5_alias_pair_u8_bf16).
+    ``separate_fp8``: the same own allocation, viewed as FP8 once at bind time (outside
+    the graph), and bound as a plain FP8 cache. With no BF16 bytes under it there is no
+    AOT dtype conflict to avoid, so the model needs no carrier: its graph inputs are FP8,
+    writes are FP8 scatters and reads need no bitcast. On Neuron a uint8 scatter costs
+    far more per layer than a BF16 or FP8 one, which the uint8 carriers pay on every
+    write.
+
+    With ``VLLM_NEURON_KV_SPLIT_POOL=1`` no carrier is used and this setting is ignored:
+    FP8 and BF16 layers never share bytes, so each FP8 buffer is bound directly as FP8
+    (see ``split_kv_pool_patch``).
+    """
+    mode = os.environ.get("VLLM_NEURON_FP8_KV_CARRIER", "uint8").strip().lower()
+    if mode not in ("uint8", "bf16", "separate", "separate_fp8"):
+        raise ValueError(
+            f"VLLM_NEURON_FP8_KV_CARRIER={mode!r} is not a carrier. "
+            "Use 'uint8', 'bf16', 'separate' or 'separate_fp8'."
+        )
+    return mode
+
+
+def _byte_alias_with_own_storage(raw: torch.Tensor) -> torch.Tensor:
+    """A uint8 tensor over the same device bytes as ``raw`` with a different storage object.
+
+    AOTAutograd groups graph inputs by storage object. A mutated uint8 input that
+    shares the storage object, and overlaps the bytes, of a BF16 input is refused
+    ("does not yet handle input mutations on views with different dtypes"). The
+    DLPack round trip makes a new storage object over the same allocation, so each
+    dtype is a graph input of its own and the write-backs stay per input. The FP8
+    layer and the BF16 layers never use the same block id in one step (vLLM gives a
+    block to one group at a time), so the two inputs never write the same bytes.
+    """
+    flat = raw.view(torch.uint8)
+    try:
+        alias = torch.from_dlpack(flat)
+    except Exception as exc:  # a backend without DLPack for this device
+        raise RuntimeError(
+            "The uint8 FP8 KV carrier needs a second storage object over the KV buffer "
+            f"and the DLPack export failed ({type(exc).__name__}: {exc}). Set "
+            "VLLM_NEURON_FP8_KV_CARRIER=bf16 for the BF16 carrier, which does not "
+            "compile at 2,048 or more blocks."
+        ) from exc
+    if (
+        alias.untyped_storage()._cdata == raw.untyped_storage()._cdata
+        or alias.untyped_storage().data_ptr() != raw.untyped_storage().data_ptr()
+        or alias.numel() != raw.numel()
+    ):
+        raise RuntimeError(
+            "The uint8 FP8 KV carrier did not get its own storage object over the same "
+            "bytes (DLPack returned the same storage or another allocation). Set "
+            "VLLM_NEURON_FP8_KV_CARRIER=bf16 for the BF16 carrier."
+        )
+    return alias
+
+
 def _kv_tensor_layer_names(kv_cache_tensor) -> list[str]:
     """Return the layer names a ``KVCacheTensor`` covers, from ``layers`` or ``shared_by``.
     vLLM renamed the field, and reading the missing one raises inside KV allocation.
@@ -11189,6 +11264,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
+        split_pool = is_split_config(kv_cache_config)
+        if split_pool and has_kv_transfer_group():
+            raise RuntimeError(
+                "The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) does not support a KV "
+                "connector (CPU offloading, NIXL): the block ids of the global and the "
+                "sliding pool overlap and a connector addresses one id space."
+            )
 
         # TODO do we need to initialize attn_backend?
 
@@ -11241,12 +11323,40 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Gate on the model capability flag so every non-GK model keeps the stock
         # per-tensor allocation below.
         if getattr(self.model, "use_stacked_kv_cache", False):
+            if split_pool:
+                raise RuntimeError(
+                    "The split KV pool does not support the stacked GK KV layout."
+                )
             return self._initialize_stacked_kv_cache(kv_cache_config)
+
+        # The views below cut each layer's buffer into whole pages of the layer's
+        # own spec (num_blocks = bytes // page_size_bytes), so they cannot read a
+        # padded page or groups with different page sizes. Fail here with the
+        # cause instead of a view-shape error.
+        group_specs = [g.kv_cache_spec for g in kv_cache_config.kv_cache_groups]
+        group_pages = {spec.page_size_bytes for spec in group_specs}
+        if len(group_pages) > 1 or any(
+            getattr(spec, "page_size_padded", None) is not None for spec in group_specs
+        ):
+            raise ValueError(
+                "The Neuron KV cache needs one unpadded page size over all KV cache "
+                f"groups, got page sizes {sorted(group_pages)} and page_size_padded "
+                f"{[getattr(s, 'page_size_padded', None) for s in group_specs]}. With "
+                "--kv-cache-dtype-skip-layers, skip only layers whose page can match "
+                "the quantized layers' page (e.g. sliding_window)."
+            )
 
         # Initialize the KV Cache tensors
         tensors = kv_cache_config.kv_cache_tensors
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         _layer_slices: dict[tuple, torch.Tensor] = {}
+        # layer name -> bytes per element of its cache dtype (split KV pool only)
+        _split_layer_itemsize: dict[str, int] = {}
+        if split_pool:
+            for _group in kv_cache_config.kv_cache_groups:
+                _group_dtype = getattr(_group.kv_cache_spec, "dtype", None)
+                for _name in _group.layer_names:
+                    _split_layer_itemsize[_name] = getattr(_group_dtype, "itemsize", 0)
         # A no-KV engine (e.g. an EPD vision encoder) gets an empty tensor list:
         # skip allocation and fall through so bind_kv_cache runs with empty caches.
         if tensors:
@@ -11257,7 +11367,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 # each has its own offset. Without it, every layer in it shares one buffer.
                 _has_layer_stride = getattr(tensor, "layer_stride", None) is not None
                 if _has_layer_stride:
-                    span = num_blocks * tensor.block_stride
+                    # Split KV pool: the global and the sliding tensors have their own
+                    # block counts (G and S). Without it every tensor has num_blocks.
+                    tensor_blocks = tensor_num_blocks(kv_cache_config, tensor_index)
+                    span = tensor_blocks * tensor.block_stride
                     assert tensor.layer_stride == span, (
                         "Neuron KV init needs each layer contiguous (layer-outermost); "
                         f"got layer_stride={tensor.layer_stride}, "
@@ -11277,8 +11390,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         # backing: views into a multi-GiB shared storage carry
                         # element offsets past 2**32, which the lowering path
                         # can truncate (silent cross-layer KV corruption).
+                        # Split KV pool: a buffer that only FP8 layers use is allocated
+                        # as uint8 and viewed as FP8 below, the same bytes and the
+                        # same plain FP8 binding as VLLM_NEURON_FP8_KV_CARRIER=
+                        # separate_fp8 (no carrier, no second storage object).
                         raw_tensor = torch.zeros(
-                            span, dtype=torch.int8, device=self.device
+                            span,
+                            dtype=(
+                                torch.uint8
+                                if split_pool
+                                and _split_layer_itemsize.get(layer_name) == 1
+                                else torch.int8
+                            ),
+                            device=self.device,
                         )
                         _layer_slices[key] = raw_tensor
                     kv_cache_raw_tensors[layer_name] = raw_tensor
@@ -11316,6 +11440,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 _kv_slices[key] = slices
             return slices
 
+        # raw buffer id -> its uint8 alias with an own storage object (FP8 carrier)
+        _u8_alias_raws: dict[int, torch.Tensor] = {}
+
         _packed_k_views: dict[tuple[int, tuple], torch.Tensor] = {}
 
         def _shared_packed_k(k_cache: torch.Tensor, shape: tuple) -> torch.Tensor:
@@ -11327,8 +11454,30 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 _packed_k_views[key] = view
             return view
 
+        # raw buffer id -> dtypes of the layers that use it (an FP8 layer needs a carrier
+        # only when a layer of another dtype uses the same bytes)
+        _raw_layer_dtypes: dict[int, set] = {}
+        for _group in kv_cache_config.kv_cache_groups:
+            _dtype = getattr(_group.kv_cache_spec, "dtype", None)
+            for _name in _group.layer_names:
+                _raw = kv_cache_raw_tensors.get(_name)
+                if _raw is not None:
+                    _raw_layer_dtypes.setdefault(id(_raw), set()).add(_dtype)
+        if split_pool:
+            # The split gives each dtype its own bytes. A buffer with two dtypes would put
+            # two mutated graph inputs of different dtypes over one storage object.
+            assert all(len(dtypes) == 1 for dtypes in _raw_layer_dtypes.values()), (
+                "Split KV pool: a KV buffer is used by layers of two dtypes: "
+                f"{[sorted(map(str, d)) for d in _raw_layer_dtypes.values() if len(d) > 1]}"
+            )
+
         # Build KV caches per group
         kv_caches = {}
+        # layer name -> (cache dtype, packed K) for FP8 layers bound as carriers
+        kv_cache_views: dict[str, tuple[torch.dtype, bool]] = {}
+        # FP8 layers bound directly on their own buffer (VLLM_NEURON_FP8_KV_CARRIER=
+        # separate_fp8): no carrier entry, listed only for the start-up log line.
+        fp8_own_layers: list[str] = []
         for group in kv_cache_config.kv_cache_groups:
             kv_cache_spec = group.kv_cache_spec
 
@@ -11367,14 +11516,79 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         block_size,
                         head_size,
                     )
-                    # K and V are backed by the same (2, ...) storage; only the K
-                    # slice is reshaped to the packed layout when FP8 packing is
-                    # enabled (same numel, different view).
-                    k_cache, v_cache, typed_tensor = _shared_kv_slices(
-                        raw_tensor, kv_cache_spec.dtype, kv_shape
-                    )
-                    if k_is_packed:
-                        k_cache = _shared_packed_k(k_cache, k_cache_shape)
+                    # --kv-cache-dtype-skip-layers: one raw buffer holds an FP8
+                    # layer and BF16 layers. AOTAutograd refuses input mutations on
+                    # aliased views of different dtypes ("does not yet handle input
+                    # mutations on views with different dtypes"; first device run,
+                    # 12-12), so each storage object may enter the graph with one
+                    # dtype only. The FP8 layer is bound as uint8 (1 byte, like FP8)
+                    # over a second storage object of the same bytes, and the model
+                    # reinterprets it as FP8 with a same-width bitcast
+                    # (_kv_cache_views). The BF16 carrier (VLLM_NEURON_FP8_KV_CARRIER=
+                    # bf16) needs a width-changing bitcast, which the device compiler
+                    # rejects at 2,048 or more blocks.
+                    carrier_mode = None
+                    if (
+                        kv_cache_dtype_skip_layers_apply(self.vllm_config.cache_config)
+                        and kv_cache_spec.dtype.itemsize == 1
+                    ):
+                        carrier_mode = _fp8_kv_carrier_mode()
+                        if len(_raw_layer_dtypes[id(raw_tensor)]) < 2:
+                            # No BF16 layer uses these bytes: bind the FP8 cache
+                            # directly, there is no AOT dtype conflict to avoid.
+                            carrier_mode = None
+                        elif carrier_mode == "bf16" and block_size % 2:
+                            carrier_mode = None
+                    if carrier_mode in ("uint8", "separate", "separate_fp8"):
+                        raw_u8 = _u8_alias_raws.get(id(raw_tensor))
+                        if raw_u8 is None:
+                            if carrier_mode == "uint8":
+                                raw_u8 = _byte_alias_with_own_storage(raw_tensor)
+                            else:
+                                raw_u8 = torch.zeros(
+                                    raw_tensor.numel(),
+                                    dtype=torch.uint8,
+                                    device=raw_tensor.device,
+                                )
+                            _u8_alias_raws[id(raw_tensor)] = raw_u8
+                        if carrier_mode == "separate_fp8":
+                            # Own bytes, viewed as FP8 here (same width, outside the
+                            # graph) and bound as a plain FP8 cache: no carrier entry.
+                            k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                                raw_u8, kv_cache_spec.dtype, kv_shape
+                            )
+                            fp8_own_layers.append(layer_name)
+                        else:
+                            k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                                raw_u8, torch.uint8, kv_shape
+                            )
+                            kv_cache_views[layer_name] = (
+                                kv_cache_spec.dtype,
+                                k_is_packed,
+                            )
+                        if k_is_packed:
+                            k_cache = _shared_packed_k(k_cache, k_cache_shape)
+                    elif carrier_mode == "bf16":
+                        carrier_shape = (
+                            num_caches,
+                            num_blocks,
+                            num_kv_heads,
+                            block_size // 2,
+                            head_size,
+                        )
+                        k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                            raw_tensor, torch.bfloat16, carrier_shape
+                        )
+                        kv_cache_views[layer_name] = (kv_cache_spec.dtype, k_is_packed)
+                    else:
+                        # K and V are backed by the same (2, ...) storage; only the K
+                        # slice is reshaped to the packed layout when FP8 packing is
+                        # enabled (same numel, different view).
+                        k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                            raw_tensor, kv_cache_spec.dtype, kv_shape
+                        )
+                        if k_is_packed:
+                            k_cache = _shared_packed_k(k_cache, k_cache_shape)
                     # Key-only caches bind a 1-element list: there is no V half.
                     kv_caches[layer_name] = (
                         [k_cache] if num_caches == 1 else [k_cache, v_cache]
@@ -11439,6 +11653,40 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
 
         # This binds the cache tensors to the model
+        if kv_cache_views:
+            # Only models that opted in (supports_kv_cache_dtype_skip_layers) get
+            # here; they read this in bind_kv_cache.
+            getattr(self.model, "_orig_mod", self.model)._kv_cache_views = kv_cache_views
+            logger.info(
+                "KV: %d FP8 layers bound as %s carriers (reinterpreted in the model)",
+                len(kv_cache_views),
+                _fp8_kv_carrier_mode(),
+            )
+        if fp8_own_layers:
+            logger.info(
+                "KV: %d FP8 layers bound as separate_fp8 carriers (own FP8 buffers, "
+                "plain FP8 caches in the model)",
+                len(fp8_own_layers),
+            )
+        if split_pool:
+            _n_by_dtype: dict[str, list[int]] = {}
+            for _raw_id, _dtypes in _raw_layer_dtypes.items():
+                _raw = next(
+                    r for r in kv_cache_raw_tensors.values() if id(r) == _raw_id
+                )
+                _n_by_dtype.setdefault(str(next(iter(_dtypes))), []).append(
+                    _raw.numel()
+                )
+            logger.info(
+                "KV split pool: %d global layers bound directly on %s own buffers and %d "
+                "sliding layers on %s own buffers, no carrier, no byte shared between "
+                "dtypes; buffers per dtype (count, bytes each): %s",
+                sum(1 for v in _split_layer_itemsize.values() if v == 1),
+                sum(len(v) for k, v in _n_by_dtype.items() if "float8" in k),
+                sum(1 for v in _split_layer_itemsize.values() if v != 1),
+                sum(len(v) for k, v in _n_by_dtype.items() if "float8" not in k),
+                {k: (len(v), sorted(set(v))) for k, v in _n_by_dtype.items()},
+            )
         self.model.bind_kv_cache(kv_caches)
 
         if self.speculative_config and self.speculative_config.use_eagle():
@@ -11472,6 +11720,153 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return self._kv_cache_full_tensors
         return kv_caches
 
+    def _skip_layers_kv_geometry(self, layers) -> dict[str, tuple[torch.dtype, int]]:
+        """Per-layer KV dtype and block size under --kv-cache-dtype-skip-layers.
+
+        A skipped layer keeps the model dtype (``kv_cache_dtype_for_layer``), so
+        it stores more bytes per token than a quantized layer. Its block size is
+        cut by the same factor, so every layer has the same page size and vLLM's
+        page unification changes nothing (no larger block, no padding). The
+        layers with the fewest bytes per token keep ``cache_config.block_size``.
+        Ergo: global FP8 layers 32 x 256 B and sliding BF16 layers 16 x 512 B,
+        both 8,192 B per page.
+
+        Args:
+            layers: The target model's ``LayerSpec`` list.
+
+        Returns:
+            Layer name -> (KV cache dtype, block size).
+
+        Raises:
+            ValueError: If a smaller block size is not a whole number, is below
+                16, does not divide P_MAX (128) or ``cache_config.block_size``,
+                or does not divide the layer's sliding window or a
+                kv_segment_size bucket.
+        """
+        cache_config = self.vllm_config.cache_config
+        block_size = cache_config.block_size
+        dtypes: dict[str, torch.dtype] = {}
+        bytes_per_token: dict[str, int] = {}
+        for layer in layers:
+            dtype = kv_cache_dtype_str_to_dtype(
+                kv_cache_dtype_for_layer(
+                    cache_config,
+                    extract_layer_index(layer.name),
+                    layer.sliding_window_size,
+                ),
+                self.vllm_config.model_config,
+            )
+            dtypes[layer.name] = dtype
+            # K and V per token, or K only for a key-only cache.
+            num_caches = 1 if layer.key_only else 2
+            bytes_per_token[layer.name] = (
+                num_caches * layer.num_kv_heads * layer.head_size * dtype.itemsize
+            )
+
+        page_bytes = block_size * min(bytes_per_token.values())
+        segment_buckets = self.neuron_config.kv_segment_size_buckets or []
+        geometry: dict[str, tuple[torch.dtype, int]] = {}
+        for layer in layers:
+            layer_bytes = bytes_per_token[layer.name]
+            layer_block_size = page_bytes // layer_bytes
+            if layer_block_size != block_size:
+                window = layer.sliding_window_size
+                problems = [
+                    (page_bytes % layer_bytes != 0, "it is not a whole number"),
+                    (layer_block_size < 16, "it is below 16"),
+                    (
+                        layer_block_size > 0 and 128 % layer_block_size != 0,
+                        "it does not divide P_MAX (128)",
+                    ),
+                    (
+                        layer_block_size > 0 and block_size % layer_block_size != 0,
+                        f"it does not divide --block-size {block_size}",
+                    ),
+                    (
+                        window is not None
+                        and layer_block_size > 0
+                        and window % layer_block_size != 0,
+                        f"it does not divide the sliding window {window}",
+                    ),
+                    (
+                        layer_block_size > 0
+                        and any(b % layer_block_size != 0 for b in segment_buckets),
+                        f"it does not divide every kv_segment_size bucket "
+                        f"{segment_buckets}",
+                    ),
+                ]
+                for failed, reason in problems:
+                    if failed:
+                        raise ValueError(
+                            f"--kv-cache-dtype-skip-layers "
+                            f"{cache_config.kv_cache_dtype_skip_layers}: layer "
+                            f"{layer.name} ({dtypes[layer.name]}, {layer_bytes} B "
+                            f"per token) needs block size {page_bytes} / "
+                            f"{layer_bytes} to match the {page_bytes} B page of "
+                            f"the other layers, and {reason}."
+                        )
+            geometry[layer.name] = (dtypes[layer.name], layer_block_size)
+        return geometry
+
+    def _check_model_supports_kv_cache_dtype_skip_layers(self) -> None:
+        """Refuse --kv-cache-dtype-skip-layers for a model that has not opted in.
+
+        A model opts in with the class attribute
+        ``supports_kv_cache_dtype_skip_layers = True``. It then promises that
+        its own KV code (scales, writes, reads) follows
+        ``kv_cache_dtype_for_layer`` per layer, and that it binds each layer to
+        its own group's cache. Models that set KV scales from the global cache
+        dtype would read a BF16 layer with scales its write never applied. The
+        stacked KV cache builds every buffer from the first group's spec, so it
+        cannot hold groups of different dtypes or block sizes.
+
+        Raises:
+            ValueError: If the model uses the stacked KV cache or has not opted in.
+        """
+        model = getattr(self.model, "_orig_mod", self.model)
+        flag = (
+            f"--kv-cache-dtype-skip-layers "
+            f"{self.vllm_config.cache_config.kv_cache_dtype_skip_layers}"
+        )
+        if getattr(model, "use_stacked_kv_cache", False):
+            raise ValueError(
+                f"{flag} is not supported with the stacked KV cache: it builds "
+                "every KV buffer from one group's dtype and block size. Drop the "
+                "flag."
+            )
+        if not getattr(model, "supports_kv_cache_dtype_skip_layers", False):
+            raise ValueError(
+                f"{flag} is not supported by {type(model).__name__} on Neuron: the "
+                "model has not declared per-layer KV cache dtypes "
+                "(supports_kv_cache_dtype_skip_layers). Drop the flag, or use "
+                "--kv-cache-dtype auto."
+            )
+
+    def _check_and_log_skip_layers_kv_specs(
+        self, specs: dict[str, KVCacheSpec]
+    ) -> None:
+        """Require one page size over the target layers' specs, and log the layout.
+
+        Raises:
+            ValueError: If the specs have more than one page size (the V1 KV
+                views cannot read padded or mixed pages).
+        """
+        pages = {spec.page_size_bytes for spec in specs.values()}
+        if len(pages) != 1:
+            raise ValueError(
+                "--kv-cache-dtype-skip-layers: the KV cache specs have different "
+                f"page sizes {sorted(pages)}; the Neuron runner needs one page size."
+            )
+        counts: dict[tuple[str, int], int] = {}
+        for spec in specs.values():
+            key = (str(spec.dtype).removeprefix("torch."), spec.block_size)
+            counts[key] = counts.get(key, 0) + 1
+        logger.info(
+            "KV: %s, page %d B",
+            ", ".join(f"{n} layers {d} b{b}" for (d, b), n in counts.items()),
+            pages.pop(),
+        )
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Get KV cache specifications for all model layers.
@@ -11486,8 +11881,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
 
         target_kv_spec = self.model.get_kv_spec()
+        # --kv-cache-dtype-skip-layers with an FP8 cache: per-layer dtype and
+        # block size. Without the flag, or with a non-FP8 cache (where the
+        # platform logs that the flag has no effect), every layer keeps the
+        # cache dtype and block size.
+        skip_layers = kv_cache_dtype_skip_layers_apply(self.vllm_config.cache_config)
+        if skip_layers:
+            self._check_model_supports_kv_cache_dtype_skip_layers()
+        layer_geometry = (
+            self._skip_layers_kv_geometry(target_kv_spec.layers)
+            if skip_layers
+            else {}
+        )
         for layer in target_kv_spec.layers:
             layer_name = layer.name
+            layer_dtype, layer_block_size = layer_geometry.get(
+                layer_name, (kv_cache_dtype, block_size)
+            )
             # Use SlidingWindowSpec for SWA layers so HMA can create separate
             # KV cache groups. When --no-disable-hybrid-kv-cache-manager is set,
             # this enables block clipping in the NiXL connector.
@@ -11496,19 +11906,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 # for a K/V pair, and keeps caches of different widths (e.g. MLA
                 # 576 vs indexer 128) in separate groups. See KeyOnlyAttentionSpec.
                 spec = KeyOnlyAttentionSpec(
-                    block_size=block_size,
+                    block_size=layer_block_size,
                     num_kv_heads=layer.num_kv_heads,
                     head_size=layer.head_size,
-                    dtype=kv_cache_dtype,
+                    dtype=layer_dtype,
                     sliding_window=layer.sliding_window_size,
                     attention_chunk_size=layer.chunk_size,
                 )
             elif layer.sliding_window_size is None:
                 spec = FullAttentionSpec(
-                    block_size=block_size,
+                    block_size=layer_block_size,
                     num_kv_heads=layer.num_kv_heads,
                     head_size=layer.head_size,
-                    dtype=kv_cache_dtype,
+                    dtype=layer_dtype,
                     sliding_window=layer.sliding_window_size,
                     attention_chunk_size=layer.chunk_size,
                 )
@@ -11516,15 +11926,31 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 # Replicated under DCP: the window is short, and vLLM 0.32
                 # refuses DCP-sharded sliding-window groups.
                 spec = SlidingWindowSpec(
-                    block_size=block_size,
+                    block_size=layer_block_size,
                     num_kv_heads=layer.num_kv_heads,
                     head_size=layer.head_size,
-                    dtype=kv_cache_dtype,
+                    dtype=layer_dtype,
                     sliding_window=layer.sliding_window_size,
                     dcp_sharded=False,
                 )
+            # The DCP interleave and ownership stride equal cache_config.block_size,
+            # so a sharded (full-attention) layer must keep that block size.
+            if (
+                isinstance(spec, FullAttentionSpec) or self._spec_is_dcp_sharded(spec)
+            ) and layer_block_size != block_size:
+                raise ValueError(
+                    f"--kv-cache-dtype-skip-layers "
+                    f"{self.vllm_config.cache_config.kv_cache_dtype_skip_layers} "
+                    f"gives the full-attention layer {layer_name} block size "
+                    f"{layer_block_size}, but full-attention layers must keep "
+                    f"--block-size {block_size} (the DCP interleave and ownership "
+                    f"stride). Skip only sliding-window layers "
+                    f"(--kv-cache-dtype-skip-layers sliding_window)."
+                )
             all_kv_cache_specs[layer_name] = spec
         self._check_dcp_shards_some_kv(all_kv_cache_specs.values())
+        if skip_layers:
+            self._check_and_log_skip_layers_kv_specs(all_kv_cache_specs)
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, (EagleProposer, DFlashProposer))
