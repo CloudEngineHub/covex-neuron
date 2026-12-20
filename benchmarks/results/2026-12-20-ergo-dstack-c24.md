@@ -4,7 +4,8 @@
 
 - **Date**: 2026-12-20
 - **Hardware / SDK**: 1× `trn2.48xlarge` (16 Trainium2 chips, `TP=64, DCP=8, LNC=2`), vLLM `0.32.0`, `vllm-neuron` `0.32.0.1.3.0`, Neuron SDK `2.34`
-- **Measured commit**: `fd1e3c25877512139fd4b5ea6d59d45062db807b`
+- **Measured commit**: `fd1e3c25877512139fd4b5ea6d59d45062db807b` (merged into `main` via `#46`, `#26`, `#25` at `76942ed`)
+- **Sanitized raw export**: [`2026-12-20-ergo-dstack-c24/c24/profile_export.jsonl`](2026-12-20-ergo-dstack-c24/c24/profile_export.jsonl) (`466` records: `415/0` profiling OK/err, `18/33` warmup OK/err; re-scored with `python3 -I benchmarks/agentx/score.py benchmarks/results/2026-12-20-ergo-dstack-c24/c24 --chips 16`)
 - **Stack**: Native BF16 `Amazon-FMR/Ergo-dspark` (`K=7`, `32K` split-ring `VLLM_NEURON_DSPARK_GROUP_RING=1`, `VLLM_NEURON_DSPARK_ROWS=32,64`), `--async-scheduling`, FP8 global / BF16 sliding split KV (`VLLM_NEURON_KV_SPLIT_POOL=1`), async Host RAM KV offloading (`OffloadingConnector`, `xfer_mode=async`, `batched_copy=true`), and Ergo decode/prefill optimizations (`MEM=0.80`, `num_seqs_buckets=[4, 8, 24]`).
 
 ## 1-Hour AgentX C24 Results (scored with `benchmarks/agentx/score.py`)
