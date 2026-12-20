@@ -105,6 +105,13 @@ class ErgoForCausalLM(nn.Module):
     """
 
     is_text_generation_model = True
+    # The DCP (global) layers run a speculative verify block as one-token rows
+    # (attention.py, ErgoAttention.forward_decode), so the platform lets DSpark run
+    # with DCP for this model.
+    supports_dcp_row_verify = True
+    # The verify graph applies speculative_config rejection_sample_method
+    # "synthetic" (model.py, ErgoForCausalLM.__init__ and forward).
+    supports_synthetic_acceptance = True
 
     def __init__(
         self,
