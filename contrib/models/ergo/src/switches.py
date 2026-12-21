@@ -85,6 +85,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "MOE_COMPACT": _graph("0", "1", "moe.py"),
     _E + "MOE_ROWS_KERNEL": _graph("0", "1", "moe.py"),
     _E + "MOE_REFERENCE": _graph("0", "1", "moe.py"),
+    _E + "EXPERTS_MXFP4": _graph("0", "1", "moe.py"),
     _E + "FP8_DECODE_HOIST_INDEX": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_LANE_SCATTER": _graph("0", "1", "attention.py", FP8_WRITE),
     _E + "FP8_DECODE_CLAMP_NARROW": _graph("0", "1", "attention.py", FP8_WRITE),
