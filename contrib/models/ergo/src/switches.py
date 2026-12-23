@@ -90,6 +90,8 @@ SWITCHES: dict[str, Switch] = {
     _E + "MOE_ROWS_KERNEL": _graph("0", "1", "moe.py"),
     _E + "DENSE4_AUTO_CROSSOVER": _graph("0", "1", "moe.py"),
     _E + "MOE_REFERENCE": _graph("0", "1", "moe.py"),
+    _E + "PREFILL_FP32_ACC": _graph("0", "1", "moe.py"),
+    _E + "FP32_COLLECTIVES": _graph("0", "1", "attention.py"),
     _E + "EXPERTS_MXFP4": _graph("0", "1", "moe.py"),
     _E + "MXFP4_POST_SCALE": _graph("0", "1", "moe.py"),
     _E + "MXFP4_CTE_OPT": _graph("0", "1", "moe.py"),
