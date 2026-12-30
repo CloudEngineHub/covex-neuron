@@ -362,8 +362,9 @@ class DSparkProposer(DFlashProposer):
         self._async_drain_fn = fn
 
     def _drain_async(self) -> None:
-        if self._async_drain_fn is not None:
-            self._async_drain_fn()
+        fn = getattr(self, "_async_drain_fn", None)
+        if fn is not None:
+            fn()
 
     def _ring_groups(self) -> int:
         base = getattr(self.model, "_orig_mod", self.model) if self.model is not None else None
@@ -477,6 +478,7 @@ class DSparkProposer(DFlashProposer):
             slot = self._free_slots.pop(0)
             # Clear the previous owner's rows: a prefix-cache hit leaves the new
             # request's first positions unwritten.
+            self._drain_async()
             with step_timing.span("ring_clear"):
                 base.model.free_slot(slot)
             self._slot_of[req_id] = slot
@@ -558,6 +560,7 @@ class DSparkProposer(DFlashProposer):
         self._clear_idle_slot_index(slot)
         if evicted_hashes and self._host_ring_capacity > 0:
             self._store_slot_to_host(slot, evicted_hashes, evicted_cov)
+        self._drain_async()
         with step_timing.span("ring_clear"):
             base.model.free_slot(slot)
         self._slot_of[req_id] = slot
