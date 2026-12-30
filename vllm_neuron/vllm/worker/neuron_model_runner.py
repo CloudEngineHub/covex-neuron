@@ -8415,45 +8415,49 @@ class NeuronModelRunner(
             ):
                 # The swap rejected the buffered future (shape/dtype mismatch
                 # or no spec-decode match), so we need to use CPU-built
-                # input_ids. But those may be stale: the previous async step's
-                # sampled tokens may still be on-device futures, not yet
-                # written back into token_ids_cpu / req_state.output_token_ids.
-                # Materialize the pending async output, reconcile
-                # num_computed_tokens_cpu with real accepted-token count
-                # (the scheduler-provided value is optimistic), then rebuild
-                # inputs from the refreshed request state.
-                #
-                # Skip on multimodal prefill: input_ids were just built fresh
-                # from the scheduler output — no stale async state to reconcile.
-                if self._materialize_pending_async_output(
-                    "async future shape/dtype mismatch"
-                ):
-                    # Re-prep after materializing stale async output. The batch
-                    # composition is unchanged from the first _prepare_model_input
-                    # above (only token *values* were refreshed), so the cross-DP
-                    # padding decision is identical — reuse it instead of issuing
-                    # a SECOND _get_dp_padding all-reduce. A second host reduce
-                    # here breaks the per-step 1:1 host-reduce/EP-forward ratio and
-                    # desyncs the DP ranks' two collective streams, deadlocking
-                    # cross-DP EP under DI (one rank stuck in the host reduce while
-                    # peers are in the device EP collective).
-                    (
-                        input_ids,
-                        positions,
-                        logits_indices,
-                        attn_metadata,
-                        spec_decode_metadata,
-                        rotary_position_ids,
-                        mm_kwargs,
-                    ) = self._prepare_model_input(
-                        scheduler_output, reuse_dp_padding=True
-                    )
-
-                    # The re-prep above refreshes token *values* only where
-                    # this rank's write cursor reached; off-rank cursors lag.
+                # input_ids.
+                if self._async_output_materialized_this_step:
+                    # Already materialized before the first _prepare_model_input
+                    # (batch composition change or spec->non-spec transition), so
+                    # the first prep already saw fresh request state — skip the
+                    # duplicate _prepare_model_input and only run off-rank decode
+                    # token fixup (a no-op on prefill steps).
                     input_ids = self._apply_async_fallback_token_fixup(
                         input_ids, scheduler_output
                     )
+                elif self._materialize_pending_async_output(
+                    "async future shape/dtype mismatch"
+                ):
+                    if any(
+                        self._is_decode_row(r)
+                        for r in range(self.input_batch.num_reqs)
+                    ):
+                        # Re-prep after materializing stale async output. The batch
+                        # composition is unchanged from the first _prepare_model_input
+                        # above (only token *values* were refreshed), so the cross-DP
+                        # padding decision is identical — reuse it instead of issuing
+                        # a SECOND _get_dp_padding all-reduce. A second host reduce
+                        # here breaks the per-step 1:1 host-reduce/EP-forward ratio and
+                        # desyncs the DP ranks' two collective streams, deadlocking
+                        # cross-DP EP under DI (one rank stuck in the host reduce while
+                        # peers are in the device EP collective).
+                        (
+                            input_ids,
+                            positions,
+                            logits_indices,
+                            attn_metadata,
+                            spec_decode_metadata,
+                            rotary_position_ids,
+                            mm_kwargs,
+                        ) = self._prepare_model_input(
+                            scheduler_output, reuse_dp_padding=True
+                        )
+
+                        # The re-prep above refreshes token *values* only where
+                        # this rank's write cursor reached; off-rank cursors lag.
+                        input_ids = self._apply_async_fallback_token_fixup(
+                            input_ids, scheduler_output
+                        )
 
             # Populate spec_decode_metadata.draft_token_ids from the previous
             # step's draft NEFF output. The draft NEFF emits a separate
